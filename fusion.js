@@ -19,6 +19,13 @@
  *  · NADA SE PISA CON VACÍO: un valor capturado (no vacío) nunca se reemplaza por
  *    uno vacío. Evita que un cliente con una pantalla desactualizada borre el
  *    conteo que otro acaba de teclear.
+ *  · VACIAR A PROPÓSITO (`_m`): la regla anterior también impedía borrar un dato
+ *    uno mismo. Para distinguir "nunca lo capturé / mi pantalla está vieja" de
+ *    "lo vacié yo a propósito" se lleva una MARCA por campo (`_m`) con la lista
+ *    blanca de campos que ESTE cliente tocó de verdad (ver marcarCampo() en
+ *    app.js). Un campo marcado GANA siempre, incluso en blanco; un campo que este
+ *    cliente no tocó se queda con lo capturado del otro lado. `_m` es estado de
+ *    fusión: app.js NUNCA lo escribe en Firestore (igual que `_t` y `_fb`).
  *  · EL PASO NO RETROCEDE: `paso` es el máximo de ambos. Si uno está en el Paso 4
  *    y otro en el Paso 2, el folio queda en 4.
  *  · ALTAS Y BAJAS SIMULTÁNEAS:
@@ -51,7 +58,47 @@ export const CAMPOS_CABECERA = [
   "verificador"
 ];
 
-/* ¿El valor está "vacío" a efectos de fusión? No pisa un dato capturado. */
+/* Campos que cada usuario puede marcar como "modificados" (ver `_m`). Es una
+   LISTA BLANCA a propósito: `real` se deriva siempre de PV+BR y `pid` es la
+   identidad de la fila; ninguno de los dos se marca ni se envía de vuelta.
+   Cualquier nombre que no esté aquí se IGNORA: `_m` se copia del documento local
+   (que en modo nube llega tal cual de Firestore para un folio reabierto), así que
+   no se puede dejar entrar contenido ajeno a la fusión. */
+export const CAMPOS_MARCA = {
+  cabecera: CAMPOS_CABECERA,
+  partida: ["codigo", "desc", "fact", "recib", "realPV", "realBR"]
+};
+
+/* Marcas de fusión: nunca se persisten (app.js las borra antes de escribir). */
+const CLAVES_ESTADO = ["_t", "_m", "_fb"];
+
+/* Lista normalizada de campos marcados de una partida, o null si no hay marcas.
+   Acepta dos formas, y las mira AMBAS:
+     · `partida._m` → marcas puestas en la PROPIA fila (por una fila editada
+       antes de guardar; se limpian al persistir).
+     · `doc._m.partidas[pid]` → marcas del folio, tal como quedaron guardadas en
+       el documento (el `pid` es la identidad estable que sobrevive al guardado). */
+function camposMarcados(partida, pid, doc){
+  const enFila = partida && partida._m;
+  const enDoc = doc && doc._m;
+  const saca = (m) => m === true ? CAMPOS_MARCA.partida
+                 : Array.isArray(m) ? m
+                 : (m && m.partidas && Array.isArray(m.partidas[pid])) ? m.partidas[pid] : [];
+  const lista = (enDoc ? saca(enDoc) : []).concat(enFila ? saca(enFila) : []);
+  if (!enDoc && !enFila) return null;
+  return lista.filter((c) => CAMPOS_MARCA.partida.includes(c));
+}
+
+/* Marcas de CABECERA de un documento (mismo formato `_m`, sin `partidas`). */
+function cabeceraMarcada(doc){
+  const m = doc && doc._m;
+  if(!m || typeof m !== "object") return [];
+  const lista = m === true ? CAMPOS_CABECERA
+              : Array.isArray(m) ? m
+              : (Array.isArray(m.cabecera) ? m.cabecera : []);
+  return lista.filter((c) => CAMPOS_CABECERA.includes(c));
+}
+
 function vacio(v) {
   return v == null || (typeof v === "string" && v.trim() === "");
 }
@@ -63,6 +110,46 @@ function recalcularReal(p) {
   const br = p.realBR === "" || p.realBR == null ? null : Number(p.realBR);
   if (pv == null && br == null) return "";
   return String((pv || 0) + (br || 0));
+}
+
+/* Registra que ESTE usuario modificó un campo, para poder guardarlo tal cual
+   (incluso vacío) y vencer el "nada se pisa con vacío". Devuelve `_m` NUEVO.
+   Parámetros:
+     m    : marcas actuales del documento (objeto `_m`, o falsy).
+     campo: nombre del campo tocado.
+     pid  : partida a la que pertenece, o falsy si es un campo de CABECERA.
+   Acepta basura sin fallar (un `_m` raro se degrada a unas marcas válidas). El
+   resultado es un objeto NUEVO, así que quien lo use conserva la referencia. */
+export function marcarCampo(m, campo, pid) {
+  const base = (m && typeof m === "object" && !Array.isArray(m)) ? m : {};
+  const cabecera = Array.isArray(base.cabecera) ? base.cabecera.slice() : [];
+  const partidas = Object.assign({}, base.partidas);
+  if (pid) {
+    const previos = Array.isArray(partidas[pid]) ? partidas[pid] : [];
+    partidas[pid] = previos.concat(campo);
+  } else {
+    cabecera.push(campo);
+  }
+  return {
+    cabecera: cabecera.filter((c) => CAMPOS_CABECERA.includes(c)),
+    partidas
+  };
+}
+
+/* Borra las marcas de fusión (`_t`, `_m`, `_fb`) de TODO el documento, sobre una
+   copia: las de cada partida y el mapa `_m` de la cabecera. Devuelve el documento
+   listo para Firestore y, sin efectos secundarios, el usado por el modo local
+   (localStorage). Es el ÚNICO punto que conoce las claves internas. */
+export function firmar(doc) {
+  const d = Object.assign({}, doc || {});
+  d.partidas = asignarPids(d.partidas).map((p) => {
+    const copia = Object.assign({}, p);
+    CLAVES_ESTADO.forEach((k) => { delete copia[k]; });
+    return copia;
+  });
+  delete d._m;
+  d._fb = firma(d);
+  return d;
 }
 
 /* Marca de tiempo (número) del último cambio de un sello, para desempatar.
@@ -117,13 +204,22 @@ export function asignarPids(partidas) {
 /* Fusiona UNA partida editada por ambos lados. Reglas:
    · Se toman los campos del lado MÁS RECIENTE (según `_t`), pero un valor
      capturado del lado más viejo NUNCA se pierde si el más nuevo lo trae vacío.
+   · EXCEPCIÓN: un campo que este cliente MARCA como modificado (`_m`) gana tal
+     cual, aunque venga vacío: es un vaciado DELIBERADO, no una pantalla vieja.
    · `real` se recalcula de PV+BR (nunca se queda desincronizado). */
-function fusionarPartida(remota, local, localEsMasNueva) {
+function fusionarPartida(remota, local, localEsMasNueva, localDoc) {
   const nueva = localEsMasNueva ? local : remota;
   const vieja = localEsMasNueva ? remota : local;
   const out = { pid: nueva.pid };
+  const marcados = camposMarcados(local, nueva.pid, localDoc);
   for (const c of CAMPOS_PARTIDA) {
-    const v = vacio(nueva[c]) ? vieja[c] : nueva[c];
+    let v;
+    if (marcados && marcados.includes(c)) {
+      /* Decisión explícita del usuario en ESTA sesión: gana, incluso en blanco. */
+      v = local[c];
+    } else {
+      v = vacio(nueva[c]) ? vieja[c] : nueva[c];
+    }
     out[c] = v == null ? "" : v;
   }
   out.real = recalcularReal(out);
@@ -185,13 +281,17 @@ export function fusionar(remoto, local, sello) {
 
     if (baja && tEdicion <= baja.t) continue;             /* borrada y sin edición posterior: no revive */
     if (baja && tEdicion > baja.t) borradas.delete(pid);  /* editada DESPUÉS del borrado: se restaura */
-    if (pr && pl) partidas.push(fusionarPartida(pr, pl, localEsMasNueva));
+    if (pr && pl) partidas.push(fusionarPartida(pr, pl, localEsMasNueva, l));
     else partidas.push(Object.assign({}, pr || pl));
   }
 
-  /* --- Cabecera: campo a campo (no pisa con vacío) y `paso` que NO retrocede. --- */
+  /* --- Cabecera: campo a campo (no pisa con vacío) y `paso` que NO retrocede.
+     Un campo marcado por este cliente (`_m`) gana tal cual, aunque vaya vacío:
+     vaciar el folio a propósito es una decisión, no una pantalla desactualizada. --- */
   const out = {};
+  const marcadosCab = cabeceraMarcada(l);
   for (const c of CAMPOS_CABECERA) {
+    if (marcadosCab.includes(c)) { out[c] = l[c] == null ? "" : l[c]; continue; }
     const nueva = localEsMasNueva ? l[c] : r[c];
     const vieja = localEsMasNueva ? r[c] : l[c];
     out[c] = vacio(nueva) ? (vieja == null ? "" : vieja) : nueva;

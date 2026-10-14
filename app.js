@@ -16,7 +16,7 @@ import {firebaseConfig} from "./firebase-config.js";
 import {buscarRegistros, normalizarTexto} from "./busqueda.js";
 /* Política de FUSIÓN para el trabajo simultáneo: varios usuarios pueden capturar
    el MISMO folio y la escritura no debe pisar el trabajo del otro. Ver fusion.js. */
-import {fusionar, asignarPids} from "./fusion.js";
+import {fusionar, asignarPids, firmar, firma, marcarCampo, CAMPOS_MARCA} from "./fusion.js";
 
 /* Si projectId queda vacío, la página guarda en este navegador (modo local). */
 const cloud = !!firebaseConfig.projectId && !!firebaseConfig.apiKey;
@@ -82,6 +82,20 @@ function problemaDePermiso(err){
    Es deliberadamente distinto al de red: aquí la conexión funciona y lo que
    falla es el permiso, así que reintentar automáticamente no arregla nada. */
 const AVISO_PERMISO = "No tienes permiso para guardar este folio con tu cuenta; los cambios quedan solo en este dispositivo.";
+/* Código y aviso del folio ELIMINADO desde otro dispositivo. Es un caso distinto
+   de los permisos y de la red: la escritura se ABORTA a propósito (ver store.save())
+   para no resucitar un folio que el otro dispositivo borró. */
+const CODIGO_FOLIO_BORRADO = "folio-eliminado";
+const AVISO_FOLIO_BORRADO = "Este folio fue eliminado desde otro dispositivo; tus cambios quedan solo en este dispositivo.";
+/* ¿Es el fallo de "folio eliminado desde otro dispositivo"? Se comprueba el código
+   (que se conserva al envolver el error de la transacción) y, como red de
+   seguridad, el propio texto del aviso. */
+function esFolioBorrado(err){
+  if(!err) return false;
+  if((err.code || "") === CODIGO_FOLIO_BORRADO) return true;
+  const detalle = (err.message || "") + " " + ((err.cause && err.cause.message) || "");
+  return detalle.indexOf(AVISO_FOLIO_BORRADO) >= 0;
+}
 /* Mensaje de último recurso cuando el fallo no se puede clasificar. Es distinto
    al de permisos a propósito: aquí el consejo es revisar la conexión. */
 const AVISO_RED = "No se pudo guardar en la nube: revisa tu conexión; los cambios quedan solo en este dispositivo.";
@@ -168,7 +182,10 @@ const store = {
      dentro de la transacción; NUNCA se copian los del documento leído (un sello
      viejo en un guardado nuevo es un error y las reglas lo rechazarían). */
   async save(a){
-    if(!cloud){ const l=await this.all(); const i=l.findIndex(x=>x.id===a.id); i<0?l.push(a):l[i]=a; localStorage.setItem(COL,JSON.stringify(l)); return; }
+    /* Modo local (sin config de Firebase): no hay otro dispositivo con el que
+       fusionar, así que se guarda tal cual… pero SIN las marcas de fusión
+       (`_m`/`_fb`), igual que en modo nube: son estado interno, no datos. */
+    if(!cloud){ const l=await this.all(); const doc0=limpiarMarcas(a); const i=l.findIndex(x=>x.id===doc0.id); i<0?l.push(doc0):l[i]=doc0; localStorage.setItem(COL,JSON.stringify(l)); return; }
     const por = (usuario && usuario.email) || a.email || "";
     try{
       await conLimite(runTransaction(db, async tx=>{
@@ -177,15 +194,29 @@ const store = {
         /* El fusor trabaja con objetos planos: se convierte el documento leído
            (puede traer Timestamps de Firestore, que marcaTiempo() entiende). */
         const remoto = snap.exists() ? snap.data() : null;
+        /* El folio EXISTÍA (esto cliente lo vio en el servidor: ya se guardó o lo
+           confirmó la escucha en vivo) y ahora no está: lo eliminaron desde otro
+           dispositivo. Recrearlo borraría la decisión del otro y rompería la
+           evidencia que Firestore ya no tiene. Se aborta SIN escribir; el trabajo
+           local sigue a salvo en este dispositivo (ver guardar()). */
+        if(!remoto && a._fb && typeof a._fb === "string"){
+          const borrado = new Error(AVISO_FOLIO_BORRADO);
+          borrado.code = CODIGO_FOLIO_BORRADO;
+          throw borrado;
+        }
+        /* `_m` (qué campos tocó el usuario) es estado de FUSIÓN: se pasa a
+           `fusionar()` y se descarta al escribir. Nunca debe llegar a Firestore. */
         const docFinal = fusionar(remoto, a, { por, en: Date.now() });
         /* El sello de tiempo se escribe como sentinela del SERVIDOR: no se puede
            falsificar ni reutilizar el de una lectura anterior. */
         docFinal.actualizadoEn = serverTimestamp();
-        /* `_t` es solo una ayuda de fusión local: no se persiste. */
-        docFinal.partidas = asignarPids(docFinal.partidas).map(p=>{
-          const copia = Object.assign({}, p); delete copia._t; return copia;
-        });
-        tx.set(ref, docFinal);
+        /* `firmar()` asigna pids, limpia las marcas de fusión de cada partida
+           (`_t`, `_m`) y deja la firma del documento (`_fb`), que es estado
+           interno de ESTE cliente y por eso NO se escribe en Firestore. */
+        const limpio = firmar(docFinal);
+        delete limpio._m;
+        delete limpio._fb;
+        tx.set(ref, limpio);
       }), 15000, "guardar");
     }catch(err){
       badgeError();
@@ -794,6 +825,19 @@ async function guardar(){
      Aquí el motivo se usa TAL CUAL, porque ya explica qué pasa y qué hacer. */
   }catch(err){
     const detalle = ((err && err.message) || "").trim();
+    /* Folio eliminado desde otro dispositivo: aviso FIJO, se detiene el
+       autoguardado de este folio y el trabajo local se conserva tal cual (no se
+       descarta, no se reintenta y no se recrea el folio). Se comprueba ANTES que
+       los permisos y la red porque su mensaje es el más específico. */
+    if(esFolioBorrado(err)){
+      rechazoGuardado = AVISO_FOLIO_BORRADO;
+      encontrado = true;
+      autoguardadoMsg = AVISO_FOLIO_BORRADO;
+      if(autoguardadoTimer){ clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
+      respaldoLocal();
+      actualizarIndicador();
+      return false;
+    }
     if(problemaDePermiso(err))                rechazoGuardado = motivoPermiso(err);
     else if(pareceBloqueo(err))               rechazoGuardado = firebaseError(err);
     else if(detalle && !/^Firebase|^Error de Firebase/.test(detalle)) rechazoGuardado = detalle;
@@ -803,6 +847,10 @@ async function guardar(){
     return false;
   }
   rechazoGuardado = "";
+  /* El documento quedó confirmado en el servidor: se recuerda con su firma, para
+     poder distinguir después un folio NUEVO (que aún no existe: el primer guardado
+     lo crea) de uno que EXISTÍA y fue eliminado (ver store.save()). */
+  marcarGuardado();
   /* Se recuerda la huella de lo que acaba de quedar a salvo: es lo que apaga el
      aviso de "Avance todavía sin guardar" y lo que evita ofrecer guardar dos veces
      el mismo folio al pulsar "Empezar otro folio". */
@@ -840,6 +888,9 @@ let autoguardando = false;     /* hay una escritura en curso */
 let autoguardadoMsg = "";      /* texto del indicador ("Guardando…", "Guardado 10:32"…) */
 let rechazoGuardado = "";      /* motivo del último rechazo de escritura (si lo hubo) */
 let editadoPor = "";           /* correo del OTRO usuario que acaba de editar el folio */
+/* El folio abierto fue ELIMINADO desde otro dispositivo (o el guardado abortó por
+   eso). Mientras esté activo: aviso fijo, sin autoguardado y sin recrear el folio. */
+let encontrado = false;
 const AUTOGUARDADO_COL = COL + "_borrador"; /* clave local del borrador de emergencia */
 
 /* Copia local inmediata del folio en curso. Se guarda BAJO la clave del borrador
@@ -848,7 +899,9 @@ const AUTOGUARDADO_COL = COL + "_borrador"; /* clave local del borrador de emerg
 function respaldoLocal(){
   try{
     if(!hayAvance(A)){ localStorage.removeItem(AUTOGUARDADO_COL); return; }
-    localStorage.setItem(AUTOGUARDADO_COL, JSON.stringify(JSON.parse(JSON.stringify(A))));
+    /* El respaldo va SIN marcas de fusión (`_m`/`_fb`): son estado interno de esta
+       sesión y no deben quedar en localStorage ni reenviarse al recuperarlo. */
+    localStorage.setItem(AUTOGUARDADO_COL, JSON.stringify(limpiarMarcas(A)));
   }catch(err){ /* localStorage lleno o bloqueado: el respaldo remoto sigue en pie */ }
 }
 
@@ -859,6 +912,9 @@ async function autoguardar(){
   if(vista !== "nueva") return true;           /* en el historial no se captura */
   if(cloud && !usuario) return true;           /* sin sesión no hay escritura (ni error) */
   respaldoLocal();                              /* capa 1: respaldo local inmediato */
+  /* El folio lo eliminaron desde otro dispositivo: NO se autoguarda más (recrearlo
+     desharía el borrado) y la copia local se conserva con el aviso ya puesto. */
+  if(encontrado) return false;
   if(!hayAvance(A)) return true;                /* nada que conservar todavía */
   if(huella(A) === A.hist) return true;         /* ya está a salvo: no se reescribe */
   /* Si todavía no cumple el esquema, el respaldo local ya conserva el avance y se
@@ -902,11 +958,46 @@ async function autoguardar(){
    acumulan: si el usuario sigue escribiendo, se reinicia el contador. */
 function programarAutoguardado(){
   respaldoLocal();                     /* respaldo local SIN esperar al debounce */
+  if(encontrado) return;               /* folio eliminado: ya no se guarda solo */
   if(autoguardadoTimer) clearTimeout(autoguardadoTimer);
   autoguardadoTimer = setTimeout(autoguardar, AUTOGUARDADO_MS);
 }
 
-/* Refresca SOLO el texto del indicador (sin repintar la pantalla ni perder el foco). */
+/* ===== Marcas de fusión (`_m`, `_fb`) y folio eliminado en otro dispositivo =====
+   `_m` guarda QUÉ CAMPOS modificó este usuario (por partida y en la cabecera) para
+   poder guardarlos tal cual, incluso en blanco: es lo que distingue un vaciado
+   deliberado de una pantalla desactualizada (ver fusion.js). `_fb` es la firma de
+   los datos que este cliente ya vio confirmados en el servidor: sirve para saber
+   que un documento inexistente antes EXISTÍA y no es un folio recién abierto. */
+
+/* Marca un campo de CABECERA como modificado por este usuario. */
+function marcarCabecera(campo){
+  A._m = marcarCampo(A._m, campo, null);
+}
+
+/* Marca un campo de una PARTIDA. `i` es el índice que llega en data-i. */
+function marcarPartida(i, campo){
+  const p = partidasSeguras(A)[i];
+  if(!p || !p.pid) return;
+  A._m = marcarCampo(A._m, campo, p.pid);
+}
+
+/* Copia sin marcas de fusión, para el modo local y para el respaldo de emergencia:
+   `_m` y `_fb` son estado interno, nunca deben viajar ni quedar en localStorage. */
+function limpiarMarcas(a){
+  const d = firmar(a);
+  d._fb = a && a._fb;
+  delete d._m;
+  return d;
+}
+
+/* ¿El documento que está en pantalla ya se confirmó en el servidor? Se recuerda
+   con la firma de los datos (`_fb`), no con un simple "ya guardé": una firma
+   actualizada solo se fija cuando la escritura remota terminó bien. */
+function marcarGuardado(){
+  if(!cloud) return;
+  A._fb = firma(A);
+}
 function actualizarIndicador(){
   const el = document.getElementById("estadoGuardado");
   if(el) el.innerHTML = textoIndicador();
@@ -928,6 +1019,9 @@ function textoIndicador(){
 /* Aviso "lo editó otro usuario": se muestra dentro de la barra del paso, junto al
    indicador de guardado. Es solo informativo: no interrumpe ni pierde el foco. */
 function avisoRemoto(){
+  /* El folio eliminado tiene prioridad: es el aviso más importante (el guardado
+     está detenido) y no debe quedar oculto por el de "editado por otro". */
+  if(encontrado) return `<span class="guardado gr" role="status">${AVISO_FOLIO_BORRADO}</span>`;
   if(!editadoPor) return "";
   return `<span class="guardado gr" role="status" title="Otro dispositivo actualizó este folio. Al guardar, los cambios se unen.">✎ Editado por ${esc(editadoPor)}</span>`;
 }
@@ -974,6 +1068,11 @@ function render(){
 
 function paso(n){
   const filas = f=>partidasSeguras(A).map((p,i)=>f(p,i)).join("");
+  /* El aviso de cada campo indica si la app puede rellenarlo sola (fecha, folio del
+     XML o PDF): al pulsar Guardar y continuar, lo que siga siendo ese valor por
+     defecto nació del sistema y NO se marca como "modificado por el usuario". */
+  const pDate = (v)=>/^\d{4}-\d{2}-\d{2}$/.test(String(v||"")) ? v : "";
+  const dataCab = (campo, def)=>`data-i="c" data-k="${campo}" data-def="${esc(def||"")}"`;
   /* `extra` va ANTES de "Guardar y continuar" a propósito: el botón que avanza de
      paso es siempre el último de la barra y no debe moverse de sitio entre pasos. */
   const nav = (extra="")=>`<div class="bar"><button class="btn sec" data-go="${n-1}" ${n===1?"disabled":""}>Anterior</button>${extra}<button class="btn" id="sig" ${PASOS[n-1].ok(A)?"":"disabled"}>Guardar y continuar</button></div>`;
@@ -1002,9 +1101,9 @@ function paso(n){
       <div id="facturaMsg" role="status" aria-live="polite" aria-atomic="false"></div>
     </div>
     <div class="grid">
-      <label>Fecha de recepción<input type="date" data-f="fecha" value="${esc(A.fecha)}"></label>
-      <label>Proveedor<input data-f="proveedor" value="${esc(A.proveedor)}"></label>
-      <label>Folio de factura<input data-f="folio" value="${esc(A.folio)}"></label>
+      <label>Fecha de recepción<input type="date" ${dataCab("fecha", pDate(hoy()))} value="${esc(A.fecha)}"></label>
+      <label>Proveedor<input ${dataCab("proveedor", "")} value="${esc(A.proveedor)}"></label>
+      <label>Folio de factura<input ${dataCab("folio", "")} value="${esc(A.folio)}"></label>
       <label>Responsable<input value="${esc((usuario&&usuario.email)||"")}" readonly aria-readonly="true" title="Se asigna solo con tu sesión"></label>
     </div>
     <p class="hint">¿Llegó otra factura? <strong>Empezar otro folio</strong> guarda esta en el historial
@@ -1182,9 +1281,13 @@ function elegirAbierto(a){
   msg = p>1
     ? `Folio ${A.folio||"sin folio"} reabierto: continúa en el Paso ${p}, donde lo dejaste.`
     : `Folio ${A.folio||"sin folio"} reabierto.`;
-  /* Se empieza a escuchar el documento: si OTRO dispositivo lo edita, la pantalla
-     se entera en vivo (ver suscribirFolio()). */
+  /* Se empieza a escuchar el documento: si OTRO dispositivo lo edita o lo ELIMINA,
+     la pantalla se entera en vivo (ver suscribirFolio()). */
   suscribirFolio(A.id);
+  /* Si el documento que se acaba de abrir no existe (lo eliminaron mientras el
+     historial estaba en pantalla), la escucha lo acaba de detectar: se limpia el
+     bloqueo del folio ANTERIOR para dejar solo el estado del folio escuchado. */
+  if(folioDesconocido && !encontrado){ encontrado = false; }
   return render();
 }
 
@@ -1199,6 +1302,9 @@ function elegirAbierto(a){
    al fusionar, terminará incorporando lo del otro sin perder nada. */
 let _folioId = null;        /* id del folio escuchado (null = ninguno) */
 let _cancelarFolio = null;  /* función para cancelar la escucha anterior */
+let folioDesconocido = false; /* el folio escuchado todavía NO existe en el servidor
+                                 (recién abierto, sin primer guardado): si de pronto
+                                 existe, es que otro dispositivo lo creó. */
 var folioRemoto = null;     /* último documento recibido del servidor */
 
 /* Un folio se pisa solo si NO hay nada local pendiente. `autoguardando` cubre la
@@ -1218,7 +1324,10 @@ function marcaSello(d){
   if(typeof v.toMillis === "function") return v.toMillis();
   if(v instanceof Date) return v.getTime();
   if(typeof v.seconds === "number") return v.seconds * 1000;
-  return 0;
+  /* Sellos en texto (ISO o cualquier cadena de una prueba/servidor): se comparan tal
+     cual. Devolver 0 haría pasar por "mismo sello" dos documentos distintos y el
+     aviso de edición ajena no se pintaría nunca. */
+  return String(v);
 }
 
 /* ¿Este cambio remoto lo hizo otra persona? Se compara con el correo de la sesión. */
@@ -1239,27 +1348,59 @@ function suscribirFolio(id){
   desuscribirFolio();
   _folioId = id;
   _cancelarFolio = onSnapshot(doc(db,COL,id), snap=>{
-    if(!snap.exists()) return;
+    /* Documento INEXISTENTE. Ya no se ignora en silencio: si este cliente sabía que
+       el folio existía (lo guardó o la propia escucha lo confirmó), entonces lo
+       ELIMINARON desde otro dispositivo → aviso fijo y fin del autoguardado. Un
+       folio NUEVO que aún no se ha guardado también da "no existe", pero ahí no hay
+       nada eliminado: solo se recuerda el estado. */
+    if(!snap.exists()){
+      if(A && A._fb) marcarFolioBorrado();
+      else if(!folioRemoto) folioDesconocido = true;
+      return;
+    }
     const d = snap.data();
-    /* El eco de MI propio guardado no debe avisar de "edición ajena". */
-    if(!esDeOtro(d)){ folioRemoto = d; editadoPor = ""; actualizarIndicador(); return; }
+    folioDesconocido = false;
+    /* Eco de MI propio trabajo: el snapshot SIN cambios respecto a lo que ya está en
+       pantalla (misma huella) no es una edición ajena, venga del primer disparo de un
+       folio ABIERTO/DESCARGADO (firma `_fb`) o de un reenvío del SDK. Se compara por
+       huella y no por `!folioRemoto` porque tras el primer eco `folioRemoto` ya queda
+       fijado: sin esto, el PRIMER cambio ajeno real se confundiría con el eco. */
+    const ecoPropio = huella(normalizar(JSON.parse(JSON.stringify(d)))) === huella(A);
     if(puedoPisar()){
       /* Nada local pendiente: se adopta el documento remoto tal cual y se repinta,
-         conservando el paso en el que el usuario estaba (nunca retrocede). */
+         conservando el paso en el que el usuario estaba (nunca retrocede). Esto cubre
+         tanto el eco propio como cualquier cambio ajeno que llegue sin captura en curso:
+         al final la pantalla queda EXACTAMENTE como el servidor. */
       const pasoPrevio = Math.max(1, Math.trunc(num(A.paso)) || 1);
+      /* La copia en pantalla, ANTES de adoptar: sirve para saber si el cambio remoto
+         aporta algo (si es idéntico, es el eco de esta misma pestaña y no hay nada
+         que anunciar, ni siquiera con el correo del propio usuario). */
+      const enPantalla = huella(A);
       A = normalizar(JSON.parse(JSON.stringify(d)));
       A.paso = Math.max(pasoPrevio, A.paso);
       A.hist = huella(A);
-      msg = `El folio ${A.folio||""} lo actualizó ${d.actualizadoPor||"otra sesión"}: ya ves los últimos cambios.`;
       folioRemoto = d;
-      editadoPor = d.actualizadoPor || "";
+      /* Al adoptar, la pantalla queda EXACTAMENTE como el servidor: no hay nada
+         "pendiente de ver", así que NO se deja el aviso rojo permanente (`editadoPor`).
+         Solo se informa con un mensaje —y únicamente si el cambio aporta algo y lo
+         firmó OTRO— de quién actualizó el folio. */
+      editadoPor = "";
+      if(enPantalla !== A.hist && esDeOtro(d)){
+        msg = `El folio ${A.folio||""} lo actualizó ${d.actualizadoPor||"otra sesión"}: ya ves los últimos cambios.`;
+      }
       render();
-      /* Tras repintar, se deja constancia del origen remoto del dato. */
+      /* El eco de esta pestaña NO debe disparar un autoguardado: ya está en el
+         servidor (es lo que se acaba de recibir). Sin esto, la descarga inicial de un
+         folio abierto programaba una escritura inútil y volvía a anunciar en rojo lo
+         que el propio usuario acababa de guardar. */
+      if(autoguardadoTimer){ clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
       actualizarIndicador();
       return;
     }
-    /* Hay captura en curso: no se toca la pantalla. Solo se avisa, y únicamente
-       si el cambio es NUEVO (evita repetir el mismo aviso en cada reenvío del SDK). */
+    /* Hay captura en curso: no se toca la pantalla. Solo se avisa de una edición ajena
+       REAL (no del eco propio), y únicamente si el cambio es NUEVO (evita repetir el
+       mismo aviso en cada reenvío del SDK). */
+    if(!esDeOtro(d) || ecoPropio){ folioRemoto = d; return; }
     const mismo = folioRemoto
       && folioRemoto.actualizadoPor === d.actualizadoPor
       && marcaSello(folioRemoto) === marcaSello(d);
@@ -1275,7 +1416,27 @@ function suscribirFolio(id){
 /* Cancela la escucha al cerrar el folio, cerrar sesión o abrir otro. */
 function desuscribirFolio(){
   if(_cancelarFolio){ try{ _cancelarFolio(); }catch(err){} }
-  _cancelarFolio = null; _folioId = null; folioRemoto = null; editadoPor = "";
+  _cancelarFolio = null; _folioId = null; folioRemoto = null; editadoPor = ""; folioDesconocido = false;
+  /* El bloqueo por "folio eliminado" es de ESTE folio: al cerrarlo se olvida (el
+     respaldo local ya quedó guardado y no se descarta nunca solo). */
+  if(encontrado){ encontrado = false; rechazoGuardado = ""; if(autoguardadoMsg === AVISO_FOLIO_BORRADO) autoguardadoMsg = ""; }
+}
+
+/* El folio escuchado (o recién guardado) NO existe en el servidor: lo eliminaron
+   desde otro dispositivo. Se deja un aviso FIJO y se DETIENE el autoguardado de
+   este folio: recrearlo desharía el borrado del otro y crearía dos documentos para
+   la misma evidencia. La copia local NO se toca (el trabajo no se pierde) y no hay
+   bucle: no se reintenta la escritura. Se idempotente: el aviso se pone una vez. */
+function marcarFolioBorrado(){
+  encontrado = true;
+  rechazoGuardado = AVISO_FOLIO_BORRADO;
+  autoguardadoMsg = AVISO_FOLIO_BORRADO;
+  if(autoguardadoTimer){ clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
+  respaldoLocal();                     /* el avance queda a salvo en este dispositivo */
+  actualizarIndicador();
+  /* Se repinta sin tocar el foco: el aviso también va en la barra del paso, así
+     aparece aunque la pantalla no tenga el indicador de guardado a la vista. */
+  if(vista === "nueva" && !autoguardando) render();
 }
 
 /* Bloque de totales para ajustar inventario.
@@ -1450,18 +1611,31 @@ document.addEventListener("input",e=>{
     debounceHist(()=>{ if(window._histPintar) window._histPintar(t.value); });
     return;
   }
-  if(t.dataset.f){ A[t.dataset.f]=t.value; }
-  else if(t.dataset.k){
-    A.partidas[+t.dataset.i][t.dataset.k]=t.value;
-    const p=A.partidas[+t.dataset.i];
+  /* `data-i="c"` son los campos de la CABECERA (fecha, proveedor, folio). Cada tecla
+     deja el campo MARCADO como modificado por este usuario: es lo que permite
+     guardar un vaciado a propósito sin abrir la puerta a que una pantalla vieja
+     borre lo capturado por otro (ver fusion.js). */
+  if(t.dataset.i==="c"){
+    const k=t.dataset.k;
+    if(!CAMPOS_MARCA.cabecera.includes(k)) return;
+    A[k]=t.value;
+    marcarCabecera(k);
+  }
+  else if(t.dataset.i!==undefined && t.dataset.k){
+    const i=+t.dataset.i, k=t.dataset.k, p=partidasSeguras(A)[i];
+    if(!p) return;
+    p[k]=t.value;
+    /* Entra en la lista blanca de campos marcables (`real` se deriva; `pid` es la
+       identidad de la fila y no se toca con el teclado). */
+    if(CAMPOS_MARCA.partida.includes(k)) marcarPartida(i,k);
     /* Conteo en anaquel dividido: al editar PV o BR se recalcula la existencia
        total (`real`) y se refresca solo su celda, sin repintar toda la pantalla
        para no perder el foco del campo que se está escribiendo. */
-    if(t.dataset.k==="realPV" || t.dataset.k==="realBR"){
+    if(k==="realPV" || k==="realBR"){
       p.real=sumarReal(p);
       const c=document.querySelector(`[data-t="${t.dataset.i}"]`); if(c) c.textContent=p.real===""?"":p.real;
     }
-    if(t.dataset.k==="recib"){const c=document.querySelector(`[data-d="${t.dataset.i}"]`);if(c)c.innerHTML=p.recib===""?"":`<span class="${cls(dR(p))}">${fmt(dR(p))}</span>`;}
+    if(k==="recib"){const c=document.querySelector(`[data-d="${t.dataset.i}"]`);if(c)c.innerHTML=p.recib===""?"":`<span class="${cls(dR(p))}">${fmt(dR(p))}</span>`;}
   } else return;
   const s=$("#sig"); if(s) s.disabled=!PASOS[A.paso-1].ok(A);
   /* Autoguardado: cada tecla/valor dispara (con retardo) la escritura, para que
@@ -1475,25 +1649,39 @@ document.addEventListener("input",e=>{
    usuario abrió el historial, la comprobación es exacta. */
 document.addEventListener("focusout", async e=>{
   const t = e.target;
-  if(!t || t.dataset.f !== "folio") return;
-  if(!String(A.folio||"").trim()) return;
+  if(!t || t.dataset.i !== "c" || t.dataset.k !== "folio") return;
   if(!Array.isArray(window._list) || !window._list.length) return;
   const f = String(A.folio).trim().toLowerCase();
   const previo = window._list.find(x=>x && x.id !== A.id && String(x.folio||"").trim().toLowerCase() === f);
   if(!previo) return;
   /* Se evita repetir el mismo aviso en cada salida del campo. */
-  if(window._folioAvisado === A.id + "|" + f) return;
-  window._folioAvisado = A.id + "|" + f;
-  msg = `El folio ${A.folio} ya está capturado (${previo.fecha} · ${previo.proveedor||"sin proveedor"}). Si es la misma factura, ábrela desde el historial en lugar de duplicarla.`;
-  render();
+  if(window._folioAvisado === A.id + "|" + f) return;  window._folioAvisado = A.id + "|" + f;  msg = `El folio ${A.folio} ya está capturado (${previo.fecha} · ${previo.proveedor||"sin proveedor"}). Si es la misma factura, ábrela desde el historial en lugar de duplicarla.`;  render();
 });
+
+
+
 document.addEventListener("change", async e=>{
   const t = e.target;
+  /* Al SALIR del Paso 1 (``Guardar y continuar``) se decide qué campos del folio
+     modificó DE VERDAD este usuario. Los que sigan con el valor por defecto que la
+     app calculó (la fecha de hoy, el folio/proveedor que trajo el XML o el PDF)
+     NO se marcan: si se marcara todo al avanzar, ese valor de relleno pisaría en la
+     fusión lo que otro dispositivo acabara de capturar (regla "nada se pisa con
+     vacío"). Un campo tocado se queda marcado aunque el usuario lo devuelva a su
+     valor original: lo importante es que lo tocó. */
+  if(t && t.dataset && t.dataset.f && t.dataset.go !== undefined && vista === "nueva"){
+    CAMPOS_MARCA.cabecera.forEach(k=>{
+      const el = document.querySelector(`[data-i="c"][data-k="${k}"]`);
+      if(!el) return;
+      const def = el.dataset.def == null ? "" : el.dataset.def;
+      if(!(el.value === def && el.value !== "")) marcarCabecera(k);
+    });
+  }
   /* Campos del formulario y de las tablas: algunos navegadores no emiten `input`
      para <select> ni rellenando fecha con el calendario. Se programa aquí el
      autoguardado para no perder ese cambio (los campos data-f de la cabecera y
      los data-k de las partidas). En modo historial no se captura, así que se ignora. */
-  if(vista === "nueva" && t && !t.dataset.go && (t.dataset.f || t.dataset.k)){
+  if(vista === "nueva" && t && !t.dataset.go && (t.dataset.i !== undefined || t.dataset.k)){
     programarAutoguardado();
   }
   /* Al salir del Paso 1 se guarda el folio SOLO: es el momento en que el usuario
@@ -2025,8 +2213,11 @@ async function leerFactura(archivo){
    pantalla con los valores viejos y el usuario debe VER que se llenaron. */
 function pintarCabecera(campos){
   (campos||[]).forEach(k=>{
-    const el = document.querySelector(`[data-f="${k}"]`);
-    if(el) el.value = A[k];
+    const el = document.querySelector(`[data-i="c"][data-k="${k}"]`);
+    /* Al traer el dato de la factura (XML/PDF) se actualiza el valor por defecto:
+       ese valor nació del SISTEMA, no del usuario, así que no se marca como
+       "modificado" si luego avanza el paso sin tocarlo (ver el evento change). */
+    if(el){ el.value = A[k]; if("def" in el.dataset) el.dataset.def = String(A[k] == null ? "" : A[k]); }
   });
 }
 

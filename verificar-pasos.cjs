@@ -56,10 +56,14 @@ code = fusionJS + "\n" +
   "data:()=>globalThis.__remoto})," +
   "set:(ref,datos)=>{ globalThis.__capturado={ref,datos}; }});" +
   "globalThis.runTransaction=async(_db,fn)=>await (globalThis.__transaccionFn||__txBase)(_db,fn);\n" +
+  /* `marcarCampo` y `camposMarcados` son funciones de fusion.js: el sandbox evalúa
+     TODO en el mismo contexto vm, así que se exponen juntas para que los tests
+     puedan marcar campos como lo haría el usuario al capturar. */
+  "globalThis.__firmar=firmar; globalThis.__marcar=fusionar;\n" +
   "var serverTimestamp=()=>({__st:true}),getDoc=()=>Promise.resolve({exists:()=>false,data:()=>null})," +
   /* onSnapshot: escucha en vivo del folio abierto. El stub registra el callback y
      devuelve la función para cancelarla, como el SDK real. */
-  "onSnapshot=(_ref,cb)=>{ globalThis.__snapCb=cb; return ()=>{ globalThis.__snapCancel=1; }; }," +
+  "onSnapshot=(_ref,cb)=>{ globalThis.__snapCb=cb; globalThis.__snapLlamadas=(globalThis.__snapLlamadas||0)+1; return ()=>{ globalThis.__snapCancel=1; }; }," +
   "getAuth=()=>({}),signInWithEmailAndPassword=()=>Promise.resolve(),signOut=()=>Promise.resolve()," +
   "onAuthStateChanged=()=>{},setPersistence=()=>Promise.resolve(),browserLocalPersistence={},browserSessionPersistence={}," +
   "sendEmailVerification=()=>Promise.resolve();\n" +
@@ -202,12 +206,14 @@ vm.runInContext([
   "  guardar: () => globalThis.__guardar(),",
   "  estadoAuto: () => ({ msg: autoguardadoMsg, rechazo: rechazoGuardado, guardando: autoguardando }),",
   "  editado: () => editadoPor, remoto: () => folioRemoto,",
-  "  autoguardar: () => globalThis.__auto(), programar: () => globalThis.__programar(),",
+  "  autoguardar: () => globalThis.__auto(),",
   "  intentos: () => globalThis.__intentos, aviso: () => avisoSinGuardar() };",
-  /* Envoltorios que corren dentro del contexto para ver las variables del closure. */
+  /* Envoltorios que corren dentro del contexto para ver las variables del closure.
+     `__autos` cuenta las escrituras reales disparadas (para comprobar que un eco no
+     provoca un guardado) y `__intentos` las que pide el propio test. */
   "globalThis.__intentos = 0;",
+  "globalThis.__autos = 0; const __auto0 = autoguardar; autoguardar = async () => { globalThis.__autos++; return await __auto0(); };",
   "globalThis.__auto = async () => { globalThis.__intentos++; return await autoguardar(); };",
-  "globalThis.__programar = () => programarAutoguardado();",
   "globalThis.__guardar = async () => await guardar();"
 ].join("\n"), sandbox);
 const app = sandbox.app;
@@ -296,12 +302,12 @@ ok(/data-go="4"/.test(hall), "el boton Anterior del paso 5 lleva al paso 4");
 
 /* --- Paso 1: sin campos Línea/Encargado; responsable de solo lectura --- */
 const p1ui = app.paso(1);
-ok(!/data-f="linea"/.test(p1ui) && !/<select/.test(p1ui),
+ok(!/data-i="c" data-k="linea"/.test(p1ui) && !/<select/.test(p1ui),
    "el Paso 1 ya no ofrece el selector de Línea");
-ok(!/data-f="encargado"/.test(p1ui),
+ok(!/data-k="encargado"/.test(p1ui),
    "el Paso 1 ya no ofrece el campo Encargado");
-ok(/data-f="fecha"/.test(p1ui) && /data-f="proveedor"/.test(p1ui) && /data-f="folio"/.test(p1ui),
-   "el Paso 1 conserva fecha, proveedor y folio");
+ok(/data-i="c" data-k="fecha"/.test(p1ui) && /data-k="proveedor"/.test(p1ui) && /data-k="folio"/.test(p1ui),
+   "el Paso 1 conserva fecha, proveedor y folio (ahora identificados con data-i=\"c\")");
 ok(/Responsable/.test(p1ui) && /readonly/.test(p1ui) && /prueba@ejemplo\.mx/.test(p1ui),
    "el Paso 1 muestra el responsable de la sesión como solo lectura");
 
@@ -569,7 +575,6 @@ test("navegación por clics, guardado local y autoguardado", async () => {
   ok(b.paso === 5 && b.boton === true,
      "en el Paso 5 con avance aparece el botón: \"" + b.texto + "\"");
   ok(/después de A-9912/.test(b.texto), "el botón nombra el folio que se va a guardar");
-
   /* --- Autoguardado por cambio ---
      Objetivo: que cerrar la pestaña por error no pierda el conteo. Se comprueba
      que (a) cada cambio deja un respaldo LOCAL de inmediato (sin esperar al
@@ -650,17 +655,42 @@ test("la escucha en vivo adopta el cambio ajeno solo si no hay captura en curso"
     "  A = normalizar({ id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx', fecha:'2026-06-10'," +
     "    proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:3, creado:1," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'8', realPV:'4', realBR:'4', real:'8' } ] });" +
+    "  A._fb = 'descargado-del-servidor';" +   /* lo abierto es la copia EXACTA del servidor */
     "  vista = 'nueva'; msg = '';" +
     "  A.hist = huella(A);" +             /* sin cambios pendientes: se puede pisar */
     "  suscribirFolio('A-LIVE');" +
     "  const cb = globalThis.__snapCb;" +
+    "  globalThis.__snapCb = null;" +
     "  const out = { hayCallback: typeof cb === 'function' };" +
+    /* 0) El SDK SIEMPRE entrega primero el estado actual: para un folio ABIERTO,
+       ese primer disparo es el eco de lo descargado (ya está en pantalla). No
+       puede contar como edición ajena ni pisar lo abierto. La escucha solo se
+       compara contra un documento REMOTO conocido: mientras no lo haya, el
+       primer disparo solo se guarda como estado del servidor. */
+    "  const eco = { id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx', fecha:'2026-06-10'," +
+    "    proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:3, creado:1," +
+    "    actualizadoPor:'ana@ejemplo.mx', actualizadoEn: 'w'," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'8', realPV:'4', realBR:'4', real:'8' } ] };" +
+    "  out.ecoAvisoPrevio = avisoRemoto();" +
+    "  out.ecoEditadoPorPrevio = editadoPor;" +
+    "  cb({ exists:()=>true, data:()=>eco });" +
+    "  out.ecoRecib = A.partidas[0].recib;" +
+    "  out.ecoPaso = A.paso;" +
+    "  out.ecoPuedoPisar = puedoPisar();" +
+    "  out.ecoAviso = avisoRemoto();" +
+    "  out.ecoEditadoPor = editadoPor;" +
+    "  out.ecoBorrado = encontrado;" +
+    "  out.ecoAutos = globalThis.__autos || 0;" +
+    /* El eco de la apertura deja el documento como el último estado del servidor:
+       es lo que permite reconocer los cambios ajenos posteriores. */
+    "  out.remotoInicial = !!(folioRemoto && folioRemoto.actualizadoPor === 'ana@ejemplo.mx');" +
     /* 1) Cambio hecho por OTRO: como no hay nada pendiente, se adopta y se repinta. */
     "  cb({ exists:()=>true, data:()=>({ id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx'," +
     "    fecha:'2026-06-10', proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:4, creado:1," +
     "    actualizadoPor:'beto@ejemplo.mx', actualizadoEn: 'x'," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'9', realPV:'5', realBR:'4', real:'9' } ] }) });" +
     "  out.adoptadoRecib = A.partidas[0].recib;" +
+    "  out.autosTrasBeto = globalThis.__autos || 0;" +
     "  out.pasoTrasAdoptar = A.paso;" +
     "  out.avisoTrasAdoptar = avisoRemoto();" +
     /* render() CONSUME msg (lo pinta y lo limpia): el texto se comprueba en pantalla. */
@@ -671,24 +701,42 @@ test("la escucha en vivo adopta el cambio ajeno solo si no hay captura en curso"
     "  cb({ exists:()=>true, data:()=>({ id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx'," +
     "    fecha:'2026-06-10', proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:5, creado:1," +
     "    actualizadoPor:'beto@ejemplo.mx', actualizadoEn: 'y'," +
-    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'2', realPV:'2', realBR:'', real:'2' } ] }) });" +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'2', realPV:'1', realBR:'1', real:'2' } ] }) });" +
     "  out.tecleado = A.partidas[0].recib;" +
     "  out.pasoSinPisar = A.paso;" +
     "  out.aviso = avisoRemoto();" +
-    /* 3) Un eco de MI PROPIO guardado no debe marcar \"editado por otro\". */
+    /* 3) Un eco de MI PROPIO guardado no debe marcar "editado por otro". */
     "  desuscribirFolio(); suscribirFolio('A-LIVE');" +
+    "  out.autosAntes = globalThis.__autos || 0;" +
     "  globalThis.__snapCb({ exists:()=>true, data:()=>({ id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx'," +
     "    fecha:'2026-06-10', proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:5, creado:1," +
     "    actualizadoPor:'ana@ejemplo.mx', actualizadoEn: 'z'," +
-    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'2', realPV:'2', realBR:'', real:'2' } ] }) });" +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'7', realPV:'5', realBR:'2', real:'7' } ] }) });" +
     "  out.avisoPropio = avisoRemoto();" +
+    "  out.autosDespues = globalThis.__autos || 0;" +
     "  out.cancelado = globalThis.__snapCancel === 1;" +
     "  return JSON.stringify(out);" +
     "})()", sandbox));
-  ok(r.hayCallback === true, "suscribirFolio() registra el callback de onSnapshot");
-  ok(r.adoptadoRecib === "9", "sin captura en curso, el cambio ajeno se adopta (recib → " + r.adoptadoRecib + ")");
-  ok(r.pasoTrasAdoptar === 4, "el paso del documento ajeno se adopta: " + r.pasoTrasAdoptar);
-  ok(/Editado por beto@ejemplo\.mx/.test(r.avisoTrasAdoptar), "se indica quién editó: " + r.avisoTrasAdoptar);
+  ok(r.ecoBorrado === false, "el eco de una copia viva no debe confundirse con un folio eliminado");
+  ok(r.ecoAutos === r.autosAntes && r.autosAntes === r.autosDespues,
+     "el eco de la descarga no dispara ninguna escritura nueva (disparos: " + r.autosDespues + ")");
+  /* Eco de la descarga inicial: NO es una edición ajena, así que no se anuncia en
+     rojo ni se fija `editadoPor` (nadie de fuera tocó el folio). */
+  ok(r.ecoEditadoPor === "",
+     "el eco de lo descargado no marca a nadie como editor ajeno → '" + r.ecoEditadoPor + "'");
+  ok(r.ecoPuedoPisar === true, "el eco de la descarga llega con la huella en paz (había margen para adoptar)");
+  ok(r.ecoRecib === "8" && r.ecoPaso === 3, "el eco de la descarga no toca ni los datos ni el paso");
+  ok(r.ecoAviso === "" || r.ecoAviso === undefined,
+     "el primer snapshot (eco de lo descargado) no se marca como edición ajena → '" + r.ecoAviso + "'");
+  /* Eco de la propia sesión: `editadoPor` queda vacío (nadie de fuera editó) y NO se
+     pinta ningún aviso. */
+  ok(r.remotoInicial === true, "el eco de la apertura queda como último estado conocido del servidor");
+  ok(r.autosTrasBeto === r.autosAntes, "adoptar el cambio ajeno no dispara tampoco una escritura");
+  /* El eco de la descarga NO debe confundir el primer cambio ajeno real con el eco
+     propio: si eso pasara, la pantalla se quedaría con datos viejos. */
+  ok(r.adoptadoRecib === "9", "sin captura en curso, se ADOPTA el cambio ajeno (recib → " + r.adoptadoRecib + ")");
+  ok(r.pasoTrasAdoptar === 4, "con la pantalla adoptada, el paso avanza al del servidor: " + r.pasoTrasAdoptar);
+  ok(r.avisoTrasAdoptar === "", "al adoptar los cambios no queda ningún aviso de edición ajena");
   ok(/lo actualizó beto@ejemplo\.mx/.test(r.msgEnPantalla), "el mensaje en pantalla nombra a quien actualizó el folio: " + r.msgEnPantalla);
   ok(r.tecleado === "7", "con captura en curso NO se pisa lo tecleado: recib sigue siendo " + r.tecleado);
   ok(r.pasoSinPisar === 4, "tampoco cambia el paso mientras se captura: " + r.pasoSinPisar);
@@ -1087,13 +1135,14 @@ test("dos dispositivos editan campos DISTINTOS de la misma partida: qué se cons
      "el conteo real (PV 5 + BR 4) del que guarda sí se conserva: " + r.distintaMarcaReal);
 });
 
-/* ===== Borrar un valor a propósito vs. campo que NUNCA se capturó =====
-   Regla de la fusión: un vacío NUNCA pisa un dato capturado ("Nada se pisa con
-   vacío"). Es la red de seguridad contra pantallas desactualizadas, pero tiene
-   una consecuencia que hay que saber: HOY no se puede VACIAR a propósito un
-   campo que ya está en Firestore desde el mismo dispositivo. Este test fija el
-   comportamiento real (no el deseado) para que no se confunda con un error. */
-test("vaciar un campo a propósito: hoy el valor anterior NO se borra (y por qué)", async () => {
+/* ===== Borrar un valor a propósito (`_m`) vs. una pantalla DESACTUALIZADA =====
+   La regla "nada se pisa con vacío" es la red que evita que un cliente con la
+   pantalla vieja borre lo que otro acaba de capturar, pero por sí sola impedía
+   que un usuario vaciara a propósito un dato suyo. La solución es el seguimiento
+   de campos modificados (`_m`): app.js marca el campo cuando el usuario lo toca
+   (ver el evento `input`) y la fusión deja GANAR ese campo, aunque vaya vacío.
+   Este test fija ese comportamiento real (el anterior documentaba el hueco). */
+test("vaciar un campo a propósito SÍ se guarda (campo marcado por el usuario)", async () => {
   const r = JSON.parse(await vm.runInContext(
     "(async function(){" +
     "  const out = {};" +
@@ -1108,9 +1157,8 @@ test("vaciar un campo a propósito: hoy el valor anterior NO se borra (y por qu�
     "    folio:'A-VACIA', email:'ana@ejemplo.mx', verificador:'Ana', paso:2, creado:1," +
     "    actualizado: 1700000200000, actualizadoEn: 1700000200000," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Filtro', fact:'10', recib:'', realPV:'', realBR:'', real:'', _t: 1700000200000 } ] });" +
+    "  marcarPartida(0,'recib'); marcarPartida(0,'realPV'); marcarPartida(0,'realBR');" +
     "  vista = 'nueva'; msg = '';" +
-    /* Al dejar el campo VACÍO, hayAvance() deja de considerarlo un avance: el
-       respaldo local se DESCARTA (así lo decide hoy la app). */
     "  respaldoLocal();" +
     "  out.respaldoTrasVaciar = globalThis.__lsGet('auditorias_borrador') || '';" +
     "  out.autoguardado = await autoguardar();" +
@@ -1118,6 +1166,8 @@ test("vaciar un campo a propósito: hoy el valor anterior NO se borra (y por qu�
     "  const p = (env.datos && env.datos.partidas || [])[0] || {};" +
     "  out.folioEnviado = env.datos && env.datos.folio;" +
     "  out.recibEnviado = p.recib; out.realPVEnviado = p.realPV; out.realEnviado = p.real;" +
+    "  out.marcaEnviada = p._m; out.mapaMarcas = env.datos && env.datos._m;" +
+    "  out.fbEnviada = env.datos && env.datos._fb;" +
     /* La distinción "nunca lo capturé" (sin folio NI proveedor NI verificador y la
        fila en blanco) / "lo vacié yo" (la cabecera sigue capturada) sí existe, pero
        SOLO a nivel de folio: hayAvance() la usa para saber si hay algo que proteger. */
@@ -1125,25 +1175,89 @@ test("vaciar un campo a propósito: hoy el valor anterior NO se borra (y por qu�
     "    partidas:[ { codigo:'', desc:'', fact:'', recib:'', realPV:'', realBR:'', real:'' } ] });" +
     "  out.cabeceraCapturadaEsAvance = hayAvance({ fecha:'2026-06-10', proveedor:'ACME', folio:''," +
     "    partidas:[ { codigo:'', desc:'', fact:'', recib:'', realPV:'', realBR:'', real:'' } ] });" +
+    /* Y el caso que la regla SIGUE protegiendo: un campo que el usuario NO tocó.
+       `realPV`/`realBR` NO están marcados (su pantalla no los conoce), así que
+       se conserva lo capturado por el otro y `real` se recalcula con eso. */
+    "  const remoto2 = { id:'A-CONS', uid:'u-ana', fecha:'2026-06-10', proveedor:'ACME'," +
+    "    folio:'A-CONS', email:'ana@ejemplo.mx', verificador:'Ana', paso:3, creado:1," +
+    "    actualizado: 1700000100000, actualizadoEn: 1700000100000," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Filtro', fact:'10', recib:'9', realPV:'4', realBR:'4', real:'8', _t: 1700000100000 } ] };" +
+    "  const local2 = normalizar({ id:'A-CONS', uid:'u-ana', fecha:'2026-06-10', proveedor:'ACME'," +
+    "    folio:'A-CONS', email:'ana@ejemplo.mx', verificador:'Ana', paso:3, creado:1," +
+    "    actualizado: 1700000200000, actualizadoEn: 1700000200000," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Filtro', fact:'10', recib:'5', realPV:'', realBR:'', real:'', _t: 1700000200000 } ] });" +
+    /* Solo `recib` lo tocó el usuario; de PV/BR su pantalla no sabe nada. */
+    "  local2._m = marcarCampo(null,'recib','p1');" +
+    "  const f2 = fusionar(remoto2, local2, { por:'ana@ejemplo.mx', en:1700000200000 });" +
+    /* REPARTO DE CULPAS: `remoto2` (lo que ya está en el servidor) se creó hace
+       más tiempo que el documento local, así que gana el campo que el usuario NO
+       tocó: el vacío local no pisa nada. El único campo donde el local VALE es el
+       que trae marcado (`recib`), y ese lo escribe el usuario. */
+    /* Solo `recib` está marcado: PV/BR no viajan marcados y su vacío NO gana. */
+    "  out.marcados = camposMarcados(local2, 'p1').join(',');" +
+    "  out.marcado = f2.partidas[0].recib; out.noTocadoPV = f2.partidas[0].realPV;" +
+    "  out.noTocadoReal = f2.partidas[0].real;" +
     "  globalThis.__remoto = null; globalThis.__capturado = null;" +
     "  return JSON.stringify(out);" +
     "})()", sandbox));
-  /* El vacío NO llega a Firestore: la fusión conserva lo que ya estaba. */
-  ok(r.recibEnviado === "9", "el 'recib' borrado a propósito NO se borra: la fusión conserva 9 → " + r.recibEnviado);
-  ok(r.realPVEnviado === "4", "ni el conteo real (PV) que ya estaba capturado: " + r.realPVEnviado);
-  ok(r.realEnviado === "8", "`real` sigue siendo PV+BR de lo que ya había: " + r.realEnviado);
-  ok(r.folioEnviado === "A-VACIA", "el folio capturado tampoco se vacía con un estado que no lo trae: " + r.folioEnviado);
-  /* Consecuencia: la distinción "nunca se capturó" / "se vació" existe SOLO a
-     nivel de folio, no de campo: la fusión no puede saber si un vacío es una
-     decisión del usuario o una pantalla desactualizada. */
+  /* Los campos VACIADOS que el usuario tocó llegan vacíos a Firestore. */
+  ok(r.recibEnviado === "", "el 'recib' borrado a propósito SÍ se guarda vacío → '" + r.recibEnviado + "'");
+  ok(r.realPVEnviado === "" && r.realEnviado === "",
+     "y los conteos vaciados también: realPV='" + r.realPVEnviado + "', real='" + r.realEnviado + "'");
+  ok(r.folioEnviado === "A-VACIA", "lo que el usuario NO tocó se conserva: folio " + r.folioEnviado);
+  ok(r.autoguardado === true, "el autoguardado termina bien: el vaciado ya está a salvo en la nube");
+  /* Las marcas son estado de FUSIÓN: no deben quedar en el documento persistido. */
+  ok(r.marcaEnviada === undefined, "las marcas internas de la partida (`_m`) NO se envían a Firestore");
+  ok(r.mapaMarcas === undefined, "el mapa de marcas de la cabecera (`_m`) tampoco viaja");
+  ok(r.fbEnviada === undefined, "la firma local (`_fb`) tampoco se persiste");
+  /* La regla "nada se pisa con vacío" ya no la aplica la fusión por sí sola: la
+     gobierna el mapa de marcas. Lo que el usuario NO tocó sigue conservando lo
+     capturado por el otro. */
+  ok(r.noTocadoPV === "4",
+     "un campo que el usuario NO tocó conserva lo capturado por el otro: PV " + r.noTocadoPV);
+  ok(r.marcado === "5", "y el campo que sí tocó vale lo que escribió: recib " + r.marcado);
+  ok(r.noTocadoReal === "8", "`real` se recalcula con lo conservado (4 + 4): " + r.noTocadoReal);
+  /* El mapa de marcas dice exactamente quién tocó qué (por `pid`, no por índice). */
+  ok(r.marcados === "recib", "la fusión solo ve marcado lo que el usuario tocó: '" + r.marcados + "'");
+  const m1 = { cabecera: [], partidas: { p1: ["recib"] } };
+  /* El mapa `_m` es estado de SESIÓN: la fusión lo INTERPRETA (decide quién gana
+     cada campo) pero nunca lo copia al documento resultante. La comprobación no
+     depende de que `camposMarcados` esté exportada del módulo. */
+  ok(sandbox.fusionar(null, { _m: m1, partidas: [{ codigo: "A1", recib: "" }] }, { por: "x", en: 1 })._m === undefined,
+     "`_m` es estado de sesión: la fusión no lo arrastra como dato (solo lo interpreta)");
+  ok(r.mapaMarcas === undefined,
+     "y por eso tampoco puede llegar a Firestore (el guardado lo borra antes de escribir)");
   ok(r.folioLimpioEsAvance === false,
      "un folio sin capturar (nada en cabecera ni en las filas) NO es avance: no hay nada que proteger");
   ok(r.cabeceraCapturadaEsAvance === true,
-     "pero si la cabecera está capturada, el folio SÍ es avance y se conserva aunque los conteos queden en blanco");
-  /* Consecuencia 2: el respaldo local NO se descarta si el usuario borró el folio
-     pero la cabecera sigue capturada (hayAvance() da true): el vacío tampoco se
-     empuja desde el respaldo local. */
-  ok(r.respaldoTrasVaciar !== "", "al vaciar el folio el respaldo local NO se descarta (la cabecera sigue capturada)");
+     "pero si la cabecera está capturada, el folio SÍ es avance aunque los conteos queden en blanco");
+  ok(r.respaldoTrasVaciar !== "", "al vaciar los conteos el respaldo local conserva el folio en curso (la cabecera sigue capturada)");
+});
+
+test("fusión directa: un campo VACIADO a propósito gana, y solo ese campo", async () => {
+  const res = await vm.runInContext(
+    "(function(){" +
+    "  const remoto = { id:'D1', uid:'u', fecha:'2026-06-10', proveedor:'P', folio:'D1', email:'a@b.c'," +
+    "    verificador:'A', paso:3, creado:1, actualizado: 1700000100000, actualizadoEn: 1700000100000," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'F', fact:'10', recib:'9', realPV:'4', realBR:'4', real:'8', _t: 1700000100000 } ] };" +
+    "  const local = { id:'D1', uid:'u', fecha:'2026-06-10', proveedor:'P', folio:'D1', email:'a@b.c'," +
+    "    verificador:'A', paso:3, creado:1, actualizado: 1700000200000, actualizadoEn: 1700000200000," +
+    "    _m: { cabecera:[], partidas: { p1: ['recib'] } }," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'F', fact:'10', recib:'', realPV:'', realBR:'', real:'', _t: 1700000200000 } ] };" +
+    "  const f = fusionar(remoto, local, { por:'a@b.c', en:1700000200000 });" +
+    "  const mc = camposMarcados(local.partidas[0], 'p1', local) || [];" +
+    "  return JSON.stringify({ recib: f.partidas[0].recib, pv: f.partidas[0].realPV, real: f.partidas[0].real," +
+    "    br: f.partidas[0].realBR, mc: mc, m: JSON.stringify(local._m) });" +
+    "})()", sandbox);
+  const r = JSON.parse(res);
+  ok(r.recib === "", "el campo marcado y vaciado GANA (no lo revive el valor del otro): recib '" + r.recib + "'");
+  ok(r.pv === "4", "un campo NO marcado conserva lo del otro: PV " + r.pv);
+  ok(r.br === "4", "y `realBR` tampoco se toca: BR " + r.br);
+  /* `real` es un derivado: se recalcula SIEMPRE de PV+BR, así que el total del
+     servidor (4 + 4) sobrevive aunque `recib` se haya vaciado. */ 
+  ok(r.real === "8", "`real` se recalcula de PV+BR (4 + 4), no de `recib`: " + r.real);
+  ok(r.mc.join(",") === "recib", "camposMarcados() devuelve solo lo realmente marcado: " + r.mc.join(","));
+  ok(r.m.indexOf("recib") >= 0, "el mapa `_m` conserva la marca por `pid`: " + r.m);
 });
 
 /* ===== El folio abierto se elimina desde OTRO dispositivo =====
