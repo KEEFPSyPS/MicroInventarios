@@ -4,6 +4,8 @@
  * Verifica la política de fusión para el trabajo SIMULTÁNEO sobre un folio:
  *   · Migración de pid en documentos viejos (sin `pid`).
  *   · Partidas distintas editadas por dos usuarios → ambas sobreviven.
+ *   · Campos DISTINTOS de la MISMA partida (recib de uno, realPV/realBR del otro)
+ *     → se conservan los dos; un vacío nunca pisa un dato capturado.
  *   · La misma partida editada por ambos → gana el más reciente, sin pisar con vacío.
  *   · Altas simultáneas → no se pierde ninguna.
  *   · Baja contra edición → gana la acción más reciente.

@@ -14,6 +14,8 @@
  * CASOS CUBIERTOS (los exigidos para el trabajo en dos dispositivos):
  *   1. Partidas DISTINTAS: cada usuario toca su propia fila → no se pierde ninguna.
  *   2. La MISMA partida: ganan los números más recientes.
+ *  2b. Campos DISTINTOS de la MISMA partida (recib de uno, realPV/realBR del otro):
+ *      se conservan los dos cambios, porque un vacío nunca pisa un dato capturado.
  *   3. ALTAS simultáneas: una fila nueva de cada lado sobrevive.
  *   4. BAJA contra EDICIÓN: gana la acción más reciente.
  *   5. ESTADO VIEJO contra NUEVO: el `paso` no retrocede.
@@ -197,6 +199,54 @@ test("dos usuarios editan la MISMA partida: gana el guardado más reciente", asy
   assert.equal(partida(final, "p1").recib, "9", "gana el conteo del guardado más reciente (Beto)");
   assert.equal(partida(final, "p1").real, "5", "`real` se recalcula de PV+BR");
   assert.equal(final.actualizadoPor, BETO, "el sello de autor es el del último que guardó");
+});
+
+/* ============ 2b) CAMPOS DISTINTOS de la MISMA partida ============ */
+test("dos usuarios editan campos DISTINTOS de la MISMA partida: se conservan los dos", async () => {
+  const id = "sim-campos-distintos";
+  /* La partida p1 está sin contar: nadie capturó todavía ni lo recibido ni el real. */
+  await sembrar(
+    base(id, "u-ana", ANA, {
+      rev: 2,
+      partidas: [
+        { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "", realPV: "", realBR: "", real: "" }
+      ]
+    })
+  );
+
+  const ana = cliente("u-ana", ANA);
+  const beto = cliente("u-beto", BETO);
+
+  /* Ana captura lo RECIBIDO (9) y no toca el conteo real. */
+  const deAna = base(id, "u-ana", ANA, {
+    actualizado: dentro(1),
+    actualizadoEn: dentro(1),
+    partidas: [
+      { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "9", realPV: "", realBR: "", real: "" }
+    ]
+  });
+  /* Beto captura el conteo REAL (PV 5 + BR 4) partiendo de una pantalla que no vio
+     lo de Ana: su fila trae `recib` VACÍO. */
+  const deBeto = base(id, "u-ana", ANA, {
+    actualizado: dentro(2),
+    actualizadoEn: dentro(2),
+    partidas: [
+      { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "", realPV: "5", realBR: "4", real: "9" }
+    ]
+  });
+
+  await guardar(ana, deAna, { por: ANA, en: dentro(1) });   /* primero Ana */
+  await guardar(beto, deBeto, { por: BETO, en: dentro(2) }); /* luego Beto */
+
+  const final = await leer(beto, id);
+  const p1 = partida(final, "p1");
+  assert.equal(p1.recib, "9", "lo RECIBIDO capturado por Ana sobrevive al guardado de Beto");
+  assert.equal(p1.realPV, "5", "el conteo REAL (PV) de Beto se conserva");
+  assert.equal(p1.realBR, "4", "y también BR");
+  assert.equal(p1.real, "9", "`real` se recalcula de PV+BR");
+  assert.equal(final.actualizadoPor, BETO, "el sello de autor es del último que guardó");
+  assert.equal(final.rev, 4, "rev avanza una unidad por cada guardado (2 → 3 → 4)");
+  assert.equal(final.partidas.length, 1, "no se duplica la partida: es la MISMA fila por `pid`");
 });
 
 /* ============ 3) ALTAS simultáneas ============ */

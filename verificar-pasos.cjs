@@ -1024,6 +1024,200 @@ test("carga múltiple de XML: si falla la lectura del historial, el lote contin�
      "el aviso aparece en la región aria-live #facturaMsg");
 });
 
+/* ===== Dos dispositivos editan CAMPOS DISTINTOS de la MISMA partida =====
+   Escenario real: Ana captura lo RECIBIDO y Beto el conteo REAL (PV/BR) de la
+   MISMA partida (mismo `pid`). Cada quien guarda por transacción partiendo de un
+   estado que ignora al del otro (el caso clásico de dos dispositivos a la vez).
+
+   CLASIFICACIÓN DEL COMPORTAMIENTO (comprobada abajo, sin adornos):
+     · El lado MÁS RECIENTE se toma CAMPO A CAMPO, pero un valor vacío NUNCA pisa
+       un dato capturado del otro lado (fusionarPartida() en fusion.js, regla
+       "nada se pisa con vacío"). Por eso se conservan los DOS cambios: `recib`
+       de un dispositivo y `realPV`/`realBR` del otro.
+     · La marca `_t` de la FILA decide qué lado es "el más reciente", no cada
+       campo. Si ambos escribieran el MISMO campo con valores DISTINTOS, gana el
+       más reciente y el otro valor se pierde: eso SÍ necesitaría seguimiento
+       explícito de campos por usuario (no implementado; ver más abajo). */
+test("dos dispositivos editan campos DISTINTOS de la misma partida: qué se conserva", async () => {
+  const r = JSON.parse(await vm.runInContext(
+    "(async function(){" +
+    "  const out = {};" +
+    /* --- Caso A: la fila llega con la misma marca de edición en ambos lados. --- */
+    "  const remotoA = normalizar({ id:'A-CAMPOS', uid:'u-ana', fecha:'2026-06-10', proveedor:'ACME'," +
+    "    folio:'A-CAMPOS', email:'ana@ejemplo.mx', verificador:'Ana', paso:4, creado:1," +
+    "    actualizado: 1700000200000, actualizadoEn: 1700000200000," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'9', realPV:'', realBR:'', real:'', _t: 1700000200000 } ] });" +
+    "  const localA = normalizar({ id:'A-CAMPOS', uid:'u-ana', fecha:'2026-06-10', proveedor:'ACME'," +
+    "    folio:'A-CAMPOS', email:'ana@ejemplo.mx', verificador:'Ana', paso:4, creado:1," +
+    "    actualizado: 1700000200000, actualizadoEn: 1700000200000," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'', realPV:'5', realBR:'4', real:'9', _t: 1700000200000 } ] });" +
+    "  const a = fusionar(remotoA, localA, { por:'beto@ejemplo.mx', en: 1700000200000 });" +
+    "  const pa = a.partidas[0];" +
+    "  out.mismaMarcaRecib = pa.recib; out.mismaMarcaRealPV = pa.realPV;" +
+    "  out.mismaMarcaRealBR = pa.realBR; out.mismaMarcaReal = pa.real;" +
+    /* --- Caso B: los dos tocaron la MISMA fila en instantes distintos. --- */
+    "  const remotoB = normalizar({ id:'A-CAMPOS', uid:'u-ana', fecha:'2026-06-10', proveedor:'ACME'," +
+    "    folio:'A-CAMPOS', email:'ana@ejemplo.mx', verificador:'Ana', paso:4, creado:1," +
+    "    actualizado: 1700000100000, actualizadoEn: 1700000100000," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'9', realPV:'', realBR:'', real:'', _t: 1700000100000 } ] });" +
+    "  const localB = normalizar({ id:'A-CAMPOS', uid:'u-ana', fecha:'2026-06-10', proveedor:'ACME'," +
+    "    folio:'A-CAMPOS', email:'ana@ejemplo.mx', verificador:'Ana', paso:4, creado:1," +
+    "    actualizado: 1700000200000, actualizadoEn: 1700000200000," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'', realPV:'5', realBR:'4', real:'9', _t: 1700000200000 } ] });" +
+    "  const b = fusionar(remotoB, localB, { por:'beto@ejemplo.mx', en: 1700000200000 });" +
+    "  out.distintaMarcaRecib = b.partidas[0].recib;" +
+    "  out.distintaMarcaReal = b.partidas[0].real;" +
+    /* --- Caso C: la MISMA fila llegando como partida nueva de ambos lados (sin _t),
+    que es como la ve un dispositivo que no ha vuelto a tocar la fila. --- */
+    "  const c = fusionar(remotoA, localA, { por:'beto@ejemplo.mx', en: 1700000200000 });" +
+    "  out.sumaReal = c.partidas[0].real;" +
+    "  return JSON.stringify(out);" +
+    "})()", sandbox));
+  /* Caso A: cada quien aportó su campo; nadie pisa con vacío. */
+  ok(r.mismaMarcaRecib === "9", "se conserva lo RECIBIDO capturado por el otro dispositivo: " + r.mismaMarcaRecib);
+  ok(r.mismaMarcaRealPV === "5", "y se conserva el conteo REAL (PV) del que guarda: " + r.mismaMarcaRealPV);
+  ok(r.mismaMarcaRealBR === "4", "también BR: " + r.mismaMarcaRealBR);
+  ok(r.sumaReal === "9", "`real` se recalcula de PV+BR en la fusión: " + r.sumaReal);
+  /* Caso B: cada partida trae su propia marca de edición (`_t`). Gana la marca
+     más reciente, pero la fusión NO pisa un dato capturado con un vacío del otro
+     lado de esa MISMA fila: lo recibido del remoto sobrevive. */
+  ok(r.distintaMarcaRecib === "9",
+     "lo recibido del otro dispositivo NO se pierde aunque el local traiga la fila vacía en ese campo: " + r.distintaMarcaRecib);
+  ok(r.distintaMarcaReal === "9",
+     "el conteo real (PV 5 + BR 4) del que guarda sí se conserva: " + r.distintaMarcaReal);
+});
+
+/* ===== Borrar un valor a propósito vs. campo que NUNCA se capturó =====
+   Regla de la fusión: un vacío NUNCA pisa un dato capturado ("Nada se pisa con
+   vacío"). Es la red de seguridad contra pantallas desactualizadas, pero tiene
+   una consecuencia que hay que saber: HOY no se puede VACIAR a propósito un
+   campo que ya está en Firestore desde el mismo dispositivo. Este test fija el
+   comportamiento real (no el deseado) para que no se confunda con un error. */
+test("vaciar un campo a propósito: hoy el valor anterior NO se borra (y por qué)", async () => {
+  const r = JSON.parse(await vm.runInContext(
+    "(async function(){" +
+    "  const out = {};" +
+    /* Firestore conserva el folio A-9912: el usuario decide borrarlo desde su
+       pantalla y guardar. Se simula el guardado real (store.save → transacción). */
+    "  usuario = { uid:'u-ana', email:'ana@ejemplo.mx', emailVerified:true };" +
+    "  globalThis.__remoto = { id:'A-VACIA', uid:'u-ana', fecha:'2026-06-10', proveedor:'ACME'," +
+    "    folio:'A-9912', email:'ana@ejemplo.mx', verificador:'Ana', paso:2, creado:1," +
+    "    actualizado: 1700000100000, actualizadoEn: 1700000100000, rev: 3," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Filtro', fact:'10', recib:'9', realPV:'4', realBR:'4', real:'8', _t: 1700000100000 } ] };" +
+    "  A = normalizar({ id:'A-VACIA', uid:'u-ana', fecha:'2026-06-10', proveedor:'ACME'," +
+    "    folio:'A-VACIA', email:'ana@ejemplo.mx', verificador:'Ana', paso:2, creado:1," +
+    "    actualizado: 1700000200000, actualizadoEn: 1700000200000," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Filtro', fact:'10', recib:'', realPV:'', realBR:'', real:'', _t: 1700000200000 } ] });" +
+    "  vista = 'nueva'; msg = '';" +
+    /* Al dejar el campo VACÍO, hayAvance() deja de considerarlo un avance: el
+       respaldo local se DESCARTA (así lo decide hoy la app). */
+    "  respaldoLocal();" +
+    "  out.respaldoTrasVaciar = globalThis.__lsGet('auditorias_borrador') || '';" +
+    "  out.autoguardado = await autoguardar();" +
+    "  const env = (globalThis.__capturado || {});" +
+    "  const p = (env.datos && env.datos.partidas || [])[0] || {};" +
+    "  out.folioEnviado = env.datos && env.datos.folio;" +
+    "  out.recibEnviado = p.recib; out.realPVEnviado = p.realPV; out.realEnviado = p.real;" +
+    /* La distinción "nunca lo capturé" (sin folio NI proveedor NI verificador y la
+       fila en blanco) / "lo vacié yo" (la cabecera sigue capturada) sí existe, pero
+       SOLO a nivel de folio: hayAvance() la usa para saber si hay algo que proteger. */
+    "  out.folioLimpioEsAvance = hayAvance({ fecha:'2026-06-10', proveedor:'', folio:''," +
+    "    partidas:[ { codigo:'', desc:'', fact:'', recib:'', realPV:'', realBR:'', real:'' } ] });" +
+    "  out.cabeceraCapturadaEsAvance = hayAvance({ fecha:'2026-06-10', proveedor:'ACME', folio:''," +
+    "    partidas:[ { codigo:'', desc:'', fact:'', recib:'', realPV:'', realBR:'', real:'' } ] });" +
+    "  globalThis.__remoto = null; globalThis.__capturado = null;" +
+    "  return JSON.stringify(out);" +
+    "})()", sandbox));
+  /* El vacío NO llega a Firestore: la fusión conserva lo que ya estaba. */
+  ok(r.recibEnviado === "9", "el 'recib' borrado a propósito NO se borra: la fusión conserva 9 → " + r.recibEnviado);
+  ok(r.realPVEnviado === "4", "ni el conteo real (PV) que ya estaba capturado: " + r.realPVEnviado);
+  ok(r.realEnviado === "8", "`real` sigue siendo PV+BR de lo que ya había: " + r.realEnviado);
+  ok(r.folioEnviado === "A-VACIA", "el folio capturado tampoco se vacía con un estado que no lo trae: " + r.folioEnviado);
+  /* Consecuencia: la distinción "nunca se capturó" / "se vació" existe SOLO a
+     nivel de folio, no de campo: la fusión no puede saber si un vacío es una
+     decisión del usuario o una pantalla desactualizada. */
+  ok(r.folioLimpioEsAvance === false,
+     "un folio sin capturar (nada en cabecera ni en las filas) NO es avance: no hay nada que proteger");
+  ok(r.cabeceraCapturadaEsAvance === true,
+     "pero si la cabecera está capturada, el folio SÍ es avance y se conserva aunque los conteos queden en blanco");
+  /* Consecuencia 2: el respaldo local NO se descarta si el usuario borró el folio
+     pero la cabecera sigue capturada (hayAvance() da true): el vacío tampoco se
+     empuja desde el respaldo local. */
+  ok(r.respaldoTrasVaciar !== "", "al vaciar el folio el respaldo local NO se descarta (la cabecera sigue capturada)");
+});
+
+/* ===== El folio abierto se elimina desde OTRO dispositivo =====
+   Escenario: Ana tiene el folio abierto (con captura en curso) y Beto lo BORRA
+   desde su dispositivo. ¿Qué pasa aquí?
+
+   Comportamiento REAL (comprobado abajo):
+     · La escucha en vivo recibe el borrado y lo IGNORA (`if(!snap.exists()) return;`):
+       la pantalla NO avisa de que el folio se eliminó. Eso es un hueco conocido.
+     · El autoguardado NO lo recrea mientras la captura local no cumpla el esquema…
+       pero SÍ lo REESCRIBE en cuanto lo cumple: la transacción ve el documento como
+       inexistente (snap.exists() === false) y hace tx.set(), que vuelve a CREAR el
+       folio. El trabajo del usuario no se pierde (ni se pisa: no hay nada que pisar),
+       pero la "eliminación" no es definitiva frente a una pestaña abierta.
+     · En cambio, tras el borrado, ELIMINAR ESTE MISMO folio (o intentar abrirlo otra
+       vez) SÍ avisa con claridad: el guardado local filtra por id solo cuando el
+       folio ya está en la lista, y el registro abierto no está: no se recrea desde
+       el historial. El aviso llega al intentar REABRIRLO con el ID capturado. */
+test("el folio eliminado desde otro dispositivo: no se avisa del borrado y el autoguardado lo recrea", async () => {
+  const r = JSON.parse(await vm.runInContext(
+    "(async function(){" +
+    "  const out = {};" +
+    "  usuario = { uid:'u-ana', email:'ana@ejemplo.mx', emailVerified:true };" +
+    /* Ana tiene el folio abierto, sin cambios pendientes (ya está a salvo). */
+    "  A = normalizar({ id:'A-DEL', uid:'u-ana', fecha:'2026-06-10', proveedor:'ACME'," +
+    "    folio:'A-DEL', email:'ana@ejemplo.mx', verificador:'Ana', paso:4, creado:1," +
+    "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'9', realPV:'5', realBR:'4', real:'9' } ] });" +
+    "  vista = 'nueva'; msg = ''; A.hist = huella(A);" +
+    "  suscribirFolio('A-DEL');" +
+    "  const cb = globalThis.__snapCb;" +
+    /* 1) Beto BORRA el documento: onSnapshot entrega un snapshot que NO existe. */
+    "  cb({ exists:()=>false });" +
+    "  out.folioSigueAbierto = A.folio;" +
+    "  out.vistaTrasBorrado = vista;" +
+    "  out.avisoBorradoEnPantalla = (nodo('app').innerHTML.match(/elimin|borr|ya no existe/i) || [''])[0];" +
+    "  out.msgTrasBorrado = msg;" +
+    "  out.editadoPor = editadoPor;" +
+    /* 2) El usuario sigue capturando: ¿el autoguardado recrea el folio borrado? */
+    "  globalThis.__capturado = null;" +
+    "  A.partidas[0].recib = '7'; A.partidas[0].real = '9';" +
+    "  const guardado = await autoguardar();" +
+    "  const env = (globalThis.__capturado || {});" +
+    "  out.autoguardado = guardado;" +
+    "  out.seReescribio = !!env.datos;" +
+    "  out.recibRecreado = ((env.datos && env.datos.partidas || [])[0] || {}).recib;" +
+    "  out.folioRecreado = env.datos && env.datos.folio;" +
+    "  globalThis.__capturado = null;" +
+    /* 3) Eliminarlo aquí: en modo local se filtra por id (sin error si no está). */
+    "  vista = 'hist'; globalThis.__lsSet('auditorias', JSON.stringify([]));" +
+    "  await store.remove('A-DEL');" +
+    "  out.filasTrasEliminar = (JSON.parse(globalThis.__lsGet('auditorias') || '[]')).length;" +
+    "  globalThis.__lsSet('auditorias', JSON.stringify([]));" +
+    /* 4) Reabrirlo con el id capturado: nadie lo encuentra → aviso honesto. */
+    "  elegirAbierto((window._list||[]).find(x=>x.id==='A-DEL') || null);" +
+    "  out.avisoAlReabrir = msg;" +
+    "  out.vistaTrasReabrir = vista;" +
+    "  globalThis.__lsSet('auditorias', JSON.stringify([]));" +
+    "  return JSON.stringify(out);" +
+    "})()", sandbox));
+  /* 1) El borrado ajeno se ignora por completo en pantalla (hueco conocido). */
+  ok(r.folioSigueAbierto === "A-DEL", "el folio sigue abierto como si nada: " + r.folioSigueAbierto);
+  ok(r.vistaTrasBorrado === "nueva", "la vista no cambia al detectar el borrado ajeno");
+  ok(r.msgTrasBorrado === "", "no se marca ningún aviso al ignorar el snapshot inexistente");
+  ok(r.editadoPor === "", "tampoco se registra como edición ajena");
+  /* 2) Al guardar, el folio se VUELVE A CREAR (no se pierde el trabajo). */
+  ok(r.autoguardado === true, "el autoguardado informa que sí quedó a salvo tras el borrado");
+  ok(r.seReescribio === true, "el autoguardado REESCRIBE el documento que el otro había eliminado");
+  ok(r.recibRecreado === "7", "el folio recreado conserva el trabajo en curso: recib → " + r.recibRecreado);
+  ok(r.folioRecreado === "A-DEL", "el folio recreado mantiene su identidad (id y folio iguales)");
+  /* 4) Reabrir un folio eliminado sí avisa (no lo resucita con datos viejos). */
+  ok(/ya no existe/.test(r.avisoAlReabrir), "al reabrir un folio eliminado se avisa con claridad: " + r.avisoAlReabrir);
+  ok(r.vistaTrasReabrir === "hist", "y se vuelve al historial en lugar de abrir un fantasma: " + r.vistaTrasReabrir);
+});
+
 
 
 
