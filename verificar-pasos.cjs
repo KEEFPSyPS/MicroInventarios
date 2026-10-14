@@ -37,16 +37,26 @@ const fusionJS = fs.readFileSync("fusion.js", "utf8").replace(/^export /gm, "");
 /* fusion.js REAL (no un stub): el test de flujo debe ejercitar la MISMA política
    de fusión que usa la app en producción, además de las funciones de app.js. */
 code = fusionJS + "\n" +
-  "const initializeApp=()=>({}),getFirestore=()=>({}),collection=()=>({}),doc=()=>({})," +
+  "const initializeApp=()=>({}),getFirestore=()=>({}),collection=()=>({})," +
   "setDoc=()=>Promise.resolve(),getDocs=()=>Promise.resolve({docs:[]}),deleteDoc=()=>Promise.resolve()," +
   /* runTransaction: la app guarda con transacción (ver store.save() en app.js).
      El stub ejecuta la función con un `tx` mínimo que devuelve el documento
      configurado en globalThis.__remoto (o "vacío") y captura la escritura en
-     globalThis.__capturado, para comprobar qué se envió sin un Firestore real. */
-  "runTransaction=async(_db,fn)=>await fn({get:()=>Promise.resolve({exists:()=>!!globalThis.__remoto," +
+     globalThis.__capturado, para comprobar qué se envió sin un Firestore real.
+     `__transaccionFn` permite que los tests simulen rechazos de Firestore
+     (permission-denied, red); se declara aquí porque los stubs de Firebase van
+     todos con `var` para no chocar con el `const` del script real. */
+  "doc=()=>({}),__transaccionFn=null;" +
+  "globalThis.__setTx=f=>{ globalThis.__transaccionFn=f; };" +
+  "globalThis.__resetTx=()=>{ globalThis.__transaccionFn=null; };\n" +
+  /* El stub base se captura en una constante declarada ANTES de exponer el
+     envoltorio: `__transaccionFn`/`runTransaction` viven en el objeto global y
+     el envoltorio se leería a sí mismo (RangeError de recursión). */
+  "const __txBase=async(_db,fn)=>await fn({get:()=>Promise.resolve({exists:()=>!!globalThis.__remoto," +
   "data:()=>globalThis.__remoto})," +
-  "set:(ref,datos)=>{ globalThis.__capturado={ref,datos}; }})," +
-  "serverTimestamp=()=>({__st:true}),getDoc=()=>Promise.resolve({exists:()=>false,data:()=>null})," +
+  "set:(ref,datos)=>{ globalThis.__capturado={ref,datos}; }});" +
+  "globalThis.runTransaction=async(_db,fn)=>await (globalThis.__transaccionFn||__txBase)(_db,fn);\n" +
+  "var serverTimestamp=()=>({__st:true}),getDoc=()=>Promise.resolve({exists:()=>false,data:()=>null})," +
   /* onSnapshot: escucha en vivo del folio abierto. El stub registra el callback y
      devuelve la función para cancelarla, como el SDK real. */
   "onSnapshot=(_ref,cb)=>{ globalThis.__snapCb=cb; return ()=>{ globalThis.__snapCancel=1; }; }," +
@@ -75,7 +85,7 @@ function nodo(id) {
   const n = Object.create(protoNodo);
   Object.assign(n, {
     id, _html: "", textContent: "", value: "", hidden: false, disabled: false,
-    files: [], isConnected: true, dataset: {},
+    files: [], isConnected: true, dataset: {}, style: {},
     classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
     insertAdjacentHTML() {}, querySelector: () => null, querySelectorAll: () => [], addEventListener() {},
     getAttribute: () => "", setAttribute() {}
@@ -187,13 +197,18 @@ vm.runInContext([
   "  procesarLoteXML, auditoriaDesdeCFDI, claveFacturaDe, partidasDeCFDI, extraerXML,",
   "  textoIndicador, texto: () => nodo('app').innerHTML, estado: () => ({vista, msg}), cloud,",
   "  avisoRemoto, desuscribirFolio, suscribirFolio, marcaSello,",
+  "  problemaDePermiso, motivoPermiso, msgNoGuardado, AVISO_PERMISO, AVISO_RED, firebaseError,",
+  "  rechazo: () => rechazoGuardado, indicador: () => textoIndicador(),",
+  "  guardar: () => globalThis.__guardar(),",
+  "  estadoAuto: () => ({ msg: autoguardadoMsg, rechazo: rechazoGuardado, guardando: autoguardando }),",
   "  editado: () => editadoPor, remoto: () => folioRemoto,",
   "  autoguardar: () => globalThis.__auto(), programar: () => globalThis.__programar(),",
   "  intentos: () => globalThis.__intentos, aviso: () => avisoSinGuardar() };",
   /* Envoltorios que corren dentro del contexto para ver las variables del closure. */
   "globalThis.__intentos = 0;",
   "globalThis.__auto = async () => { globalThis.__intentos++; return await autoguardar(); };",
-  "globalThis.__programar = () => programarAutoguardado();"
+  "globalThis.__programar = () => programarAutoguardado();",
+  "globalThis.__guardar = async () => await guardar();"
 ].join("\n"), sandbox);
 const app = sandbox.app;
 const A = app.A;
@@ -680,6 +695,106 @@ test("la escucha en vivo adopta el cambio ajeno solo si no hay captura en curso"
   ok(/beto@ejemplo\.mx/.test(r.aviso), "pero sí se avisa de la edición ajena: " + r.aviso);
   ok(r.avisoPropio === "", "un eco del propio guardado no se marca como edición ajena");
   ok(r.cancelado === true, "desuscribirFolio() cancela la escucha anterior");
+});
+
+/* ===== Rechazo de permisos vs. fallo de red al guardar =====
+   En producción, al guardar un folio de OTRA cuenta, Firestore responde
+   permission-denied y la pantalla mostraba "Sin conexión: guardado local":
+   engañoso, porque la conexión funcionaba y lo que fallaba era el permiso.
+   Se comprueba que:
+     1) permission-denied → aviso FIJO y claro (no "Sin conexión"),
+     2) el aviso sale en ROJO (gr) en el indicador,
+     3) NO hay bucle de reintentos: autoguardar() solo escribe UNA vez,
+     4) la copia local del trabajo SIGUE intacta (no se descarta),
+     5) un fallo real de red conserva el aviso de siempre,
+     6) guardar() nunca lanza (nada de "Uncaught (in promise)"). */
+test("permission-denied avisa claro, no reintenta en bucle y conserva la copia local", async () => {
+  const r = JSON.parse(await vm.runInContext(
+    "(async function(){" +
+    "  const out = {};" +
+    "  usuario = { uid:'u-luis', email:'luis@ejemplo.mx', emailVerified:true };" +
+    /* Cada intento de escritura cuenta y falla con permission-denied, tal como
+       responde Firestore cuando el documento lo capturó otra cuenta. */
+    "  globalThis.__txIntentos = 0;" +
+    "  globalThis.__setTx(async () => { globalThis.__txIntentos++; const e = new Error('Missing or insufficient permissions.');" +
+    "    e.code = 'permission-denied'; throw e; });" +
+    "  A = blank(); vista = 'nueva'; msg = '';" +
+    "  A.id = 'A-AJENO'; A.folio = 'A-AJENO'; A.proveedor = 'ACME'; A.fecha = '2026-06-10';" +
+    "  A.paso = 1; A.trimestre = '2026-T2';" +
+    "  A.partidas = [ { codigo:'C1', desc:'Cosa', fact:'5', recib:'5', realPV:'5', realBR:'', real:'5' } ];" +
+    "  programarAutoguardado();" +               /* respaldo local inmediato */
+    "  const borradorAntes = localStorage.getItem('auditorias_borrador') || '';" +
+    /* El avance aún NO está a salvo: la huella difiere del respaldo, así que
+       hay algo real que perder si el rechazo descartara la copia local. */
+    "  out.habiaPendiente = huella(A) !== A.hist;" +
+    "  out.borradorLargo = borradorAntes.length;" +
+    "  out.okAuto = await autoguardar();" +       /* primer y único intento */
+    "  out.intentosTrasUno = globalThis.__txIntentos;" +
+    "  out.msg = autoguardadoMsg;" +
+    "  out.rechazo = rechazoGuardado;" +
+    "  out.indicador = textoIndicador();" +
+    "  out.launcho = false;" +
+    /* El guardado explícito tampoco puede lanzar: es el "Uncaught (in promise)". */
+    "  try{ out.okGuardar = await guardar(); }catch(e){ out.launcho = true; }" +
+    "  out.intentosTotales = globalThis.__txIntentos;" +
+    "  out.borradorDespues = localStorage.getItem('auditorias_borrador') || '';" +
+    "  out.sinConexionEnIndicador = /Sin conexión/.test(out.indicador);" +
+    "  out.msgNoGuardado = msgNoGuardado();" +
+    /* Sin cambios NUEVOS no se reescribe; con un cambio nuevo, sí: solo UN
+       intento más. No hay bucle automático por el simple hecho de haber fallado. */
+    "  out.intentosAntesDeCambio = globalThis.__txIntentos;" +
+    "  A.partidas[0].recib = '4';" +
+    "  await autoguardar();" +
+    "  out.intentosTrasCambio = globalThis.__txIntentos;" +
+    "  globalThis.__resetTx();" +
+    "  return JSON.stringify(out);" +
+    "})()", sandbox));
+  ok(r.okAuto === false, "autoguardar() informa que la escritura NO quedó a salvo");
+  ok(/No tienes permiso para guardar este folio con tu cuenta/.test(r.msg),
+     "el aviso por permisos es fijo y claro: " + r.msg);
+  ok(r.sinConexionEnIndicador === false, "el indicador NO dice 'Sin conexión' cuando el fallo es de permisos");
+  ok(/class="guardado gr"/.test(r.indicador), "el aviso de permisos se pinta en rojo: " + r.indicador);
+  ok(r.rechazo === r.msg, "el motivo del rechazo queda en el estado del autoguardado");
+  ok(r.intentosTrasUno === 1, "un solo intento de escritura por guardado (sin reintentos en bucle): " + r.intentosTrasUno);
+  ok(r.launcho === false && r.okGuardar === false, "guardar() devuelve false y NO lanza (no hay 'Uncaught (in promise)')");
+  ok(r.intentosAntesDeCambio === 2, "no se reintenta solo mientras no haya cambios nuevos: " + r.intentosAntesDeCambio);
+  ok(r.intentosTrasCambio === 3, "con un cambio nuevo sí se vuelve a intentar UNA vez: " + r.intentosTrasCambio);
+  ok(r.habiaPendiente === true, "antes del intento había avance sin guardar (algo que proteger)");
+  ok(r.borradorLargo > 0, "el respaldo local del trabajo existe antes del intento (" + r.borradorLargo + " caracteres)");
+  /* El borrador local debe sobrevivir al rechazo con el MISMO trabajo dentro:
+     no se descarta ni se pierde la captura pendiente. */
+  ok(/A-AJENO/.test(r.borradorDespues) && /"codigo":"C1"/.test(r.borradorDespues),
+     "la copia local del trabajo sigue intacta tras el rechazo (no se descarta)");
+  ok(/fecha, proveedor y folio/.test(r.msgNoGuardado) === false,
+     "el mensaje del guardado explícito muestra el motivo real, no el genérico: " + r.msgNoGuardado);
+});
+
+test("un fallo de red conserva el aviso 'Sin conexión' y no se confunde con permisos", async () => {
+  const r = JSON.parse(await vm.runInContext(
+    "(async function(){" +
+    "  usuario = { uid:'u-luis', email:'luis@ejemplo.mx', emailVerified:true };" +
+    "  globalThis.__setTx(async () => { const e = new Error('Failed to fetch'); e.code = 'unavailable'; throw e; });" +
+    "  A = blank(); vista = 'nueva'; msg = '';" +
+    "  A.id = 'A-RED'; A.folio = 'A-RED'; A.proveedor = 'ACME'; A.fecha = '2026-06-10';" +
+    "  A.paso = 1; A.trimestre = '2026-T2';" +
+    "  A.partidas = [ { codigo:'C1', desc:'Cosa', fact:'5', recib:'5', realPV:'5', realBR:'', real:'5' } ];" +
+    "  const okAuto = await autoguardar();" +
+    "  const out = { okAuto, msg: autoguardadoMsg, indicador: textoIndicador()," +
+    "    esPermiso: problemaDePermiso({code:'unavailable'})," +
+    "    permisosDeRed: problemaDePermiso({code:'permission-denied', message:'ERR_BLOCKED_BY_CLIENT'}) };" +
+    "  globalThis.__resetTx();" +
+    "  return JSON.stringify(out);" +
+    "})()", sandbox));
+  ok(r.okAuto === false, "autoguardar() devuelve false ante un fallo de red");
+  ok(r.msg === "Sin conexión: guardado local" ||
+     /No se pudo guardar en la nube|No se pudo conectar con Firestore|Sin conexión/.test(r.msg),
+     "el fallo de red conserva un aviso de conexión (no de permisos): " + r.msg);
+  ok(/gn/.test(r.indicador), "el aviso de red usa el color de aviso (gn): " + r.indicador);
+  ok(r.okAuto === false && r.msg.indexOf("permiso") === -1,
+     "el fallo de red no se confunde con un rechazo de permisos: " + r.msg);
+  ok(r.esPermiso === false, "'unavailable' NO se clasifica como rechazo de permisos");
+  ok(r.permisosDeRed === false,
+     "un permission-denied que en realidad es un bloqueo de red NO se trata como permisos");
 });
 
 /* ===== Carga múltiple de XML: un CFDI = una auditoría =====

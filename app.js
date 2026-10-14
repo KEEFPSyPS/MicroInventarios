@@ -64,6 +64,35 @@ function pareceBloqueo(err){
   return false;
 }
 
+/* ¿El fallo es un RECHAZO DE PERMISOS (las reglas no dejan escribir) y NO un
+   problema de red? Confundirlos es lo que producía el aviso engañoso
+   "Sin conexión: guardado local" al intentar guardar un folio de otra cuenta.
+   Firestore devuelve `permission-denied` tanto cuando las reglas rechazan la
+   escritura como, en raras ocasiones, cuando un bloqueador corta el canal; por
+   eso se descarta primero un bloqueo/red real (pareceBloqueo) y solo después se
+   acepta el código. Dentro de una transacción el código viaja envuelto en
+   `err.cause`, así que también se mira ahí. */
+function problemaDePermiso(err){
+  if(pareceBloqueo(err)) return false;                 /* red/bloqueo: no es permisos */
+  const c = (err && err.code) || (err && err.cause && err.cause.code) || "";
+  return c === "permission-denied";
+}
+
+/* Aviso FIJO y claro cuando las reglas rechazan el guardado por permisos.
+   Es deliberadamente distinto al de red: aquí la conexión funciona y lo que
+   falla es el permiso, así que reintentar automáticamente no arregla nada. */
+const AVISO_PERMISO = "No tienes permiso para guardar este folio con tu cuenta; los cambios quedan solo en este dispositivo.";
+/* Mensaje de último recurso cuando el fallo no se puede clasificar. Es distinto
+   al de permisos a propósito: aquí el consejo es revisar la conexión. */
+const AVISO_RED = "No se pudo guardar en la nube: revisa tu conexión; los cambios quedan solo en este dispositivo.";
+function motivoPermiso(err){
+  const detalle = (err && err.message) || (err && err.cause && err.cause.message) || "";
+  /* El caso «otra cuenta» ya trae su propia explicación (y el correo del autor):
+     se muestra tal cual, que es más útil que el texto genérico. */
+  if(/la capturó otra cuenta/.test(detalle)) return detalle;
+  return AVISO_PERMISO;
+}
+
 /* Traduce los errores de Firestore a mensajes claros en español. */
 function firebaseError(err){
   const c = (err && err.code) || "";
@@ -187,9 +216,12 @@ const store = {
       }
       /* Se reenvía el fallo con el código y el mensaje ya normalizados: el error
          envuelto de la transacción no trae `code` de primer nivel y el mensaje
-         al usuario saldría vacío. */
-      const fallo = Object.assign({}, err, { code: codigo, message: detalle || String(err) });
-      throw new Error(firebaseError(fallo));
+         al usuario saldría vacío. El `code` se adjunta al Error para que quien
+         llame (guardar()) pueda clasificar la causa sin volver a analizar texto. */
+      const fallo = new Error(firebaseError(Object.assign({}, err, { code: codigo, message: detalle || String(err) })));
+      fallo.code = codigo;
+      fallo.cause = err;
+      throw fallo;
     }
   },
   async remove(id){
@@ -750,7 +782,27 @@ async function guardar(){
      Firestore desde el Paso 1: así aparece en el historial y se puede retomar
      después, aunque todavía no tenga partidas con código. */
   if(!guardable(A) && !guardableBorrador(A)) return false;
-  await store.save(JSON.parse(JSON.stringify(A)));
+  /* La escritura se hace a prueba de fallos: guardar() NUNCA lanza. Antes, un
+     rechazo de las reglas (folio de otra cuenta) salía del manejador async como
+     "Uncaught (in promise)" y el usuario no veía nada. El motivo se traduce y se
+     deja en el estado del autoguardado, que es lo que pinta el indicador. */
+  try{
+    await store.save(JSON.parse(JSON.stringify(A)));
+  /* `store.save()` ya tradujo el fallo a un mensaje en español (red, permisos,
+     cuota, etc.). Envolverlo añade ruido y oculta la causa: el usuario ve
+     "No se pudo guardar: <otro mensaje largo>" y no sabe si es red o permisos.
+     Aquí el motivo se usa TAL CUAL, porque ya explica qué pasa y qué hacer. */
+  }catch(err){
+    const detalle = ((err && err.message) || "").trim();
+    if(problemaDePermiso(err))                rechazoGuardado = motivoPermiso(err);
+    else if(pareceBloqueo(err))               rechazoGuardado = firebaseError(err);
+    else if(detalle && !/^Firebase|^Error de Firebase/.test(detalle)) rechazoGuardado = detalle;
+    else                                      rechazoGuardado = AVISO_RED;
+    autoguardadoMsg = rechazoGuardado;
+    actualizarIndicador();
+    return false;
+  }
+  rechazoGuardado = "";
   /* Se recuerda la huella de lo que acaba de quedar a salvo: es lo que apaga el
      aviso de "Avance todavía sin guardar" y lo que evita ofrecer guardar dos veces
      el mismo folio al pulsar "Empezar otro folio". */
@@ -762,6 +814,13 @@ async function guardar(){
      pero incompleto, y el usuario debe saberlo. */
   if(avisoLimite) msg = "Se guardaron las primeras " + MAX_PARTIDAS + " partidas: el límite por auditoría es " + MAX_PARTIDAS + ". Las demás no se almacenaron.";
   return true;
+}
+
+/* Mensaje cuando un guardado explícito no procede. Si la escritura fue RECHAZADA
+   (permisos o red), se muestra ese motivo —el usuario necesita saber que su folio
+   no llegó a la nube—; si solo faltaban datos, se le pide completarlos. */
+function msgNoGuardado(){
+  return rechazoGuardado || "No se guardó el folio: revisa fecha, proveedor y folio.";
 }
 
 /* ===== Autoguardado =====
@@ -779,6 +838,7 @@ const AUTOGUARDADO_MS = 900;   /* espera tras la última tecla */
 let autoguardadoTimer = null;  /* debounce de la escritura remota */
 let autoguardando = false;     /* hay una escritura en curso */
 let autoguardadoMsg = "";      /* texto del indicador ("Guardando…", "Guardado 10:32"…) */
+let rechazoGuardado = "";      /* motivo del último rechazo de escritura (si lo hubo) */
 let editadoPor = "";           /* correo del OTRO usuario que acaba de editar el folio */
 const AUTOGUARDADO_COL = COL + "_borrador"; /* clave local del borrador de emergencia */
 
@@ -809,12 +869,28 @@ async function autoguardar(){
   actualizarIndicador();
   try{
     const ok = await guardar();                 /* capa 2: escritura (Firestore o local) */
-    autoguardadoMsg = ok ? `Guardado ${new Date().toLocaleTimeString("es-MX",{hour:"2-digit",minute:"2-digit"})}`
-                         : "Cambios pendientes";
+    /* guardar() no lanza: devuelve false tanto si el documento aún no cumple el
+       esquema (no hay nada que guardar todavía) como si la escritura fue
+       RECHAZADA. Se distinguen por `rechazoGuardado`:
+         · rechazo de permisos → aviso fijo y claro. NO se reintenta solo: reintentar
+           no arregla un permiso y dejaría la app martillando Firestore en un bucle
+           inútil. La copia local ya está hecha, así que el trabajo NO se pierde.
+         · rechazo de red → se conserva el aviso de siempre, que sí invita a
+           volver a intentarlo cuando vuelva la conexión.
+         · sin rechazo → simplemente faltaban datos: no se pinta alarma. */
+    if(rechazoGuardado){
+      autoguardadoMsg = rechazoGuardado;
+    }else{
+      autoguardadoMsg = ok ? `Guardado ${new Date().toLocaleTimeString("es-MX",{hour:"2-digit",minute:"2-digit"})}`
+                           : "Cambios pendientes";
+    }
     return ok;
   }catch(err){
-    /* Un fallo de red no debe romper la captura: el respaldo local ya está hecho. */
-    autoguardadoMsg = "Sin conexión: guardado local";
+    /* Red de seguridad: guardar() ya no debería lanzar, pero si algo se escapa no
+       puede romper la captura ni perderse el respaldo local. Se clasifica igual. */
+    rechazoGuardado = problemaDePermiso(err) ? motivoPermiso(err)
+                     : (pareceBloqueo(err) ? firebaseError(err) : AVISO_RED);
+    autoguardadoMsg = rechazoGuardado;
     return false;
   }finally{
     autoguardando = false;
@@ -837,7 +913,14 @@ function actualizarIndicador(){
 }
 function textoIndicador(){
   if(autoguardando) return `<span class="guardado gu" role="status">● Guardando…</span>`;
-  if(autoguardadoMsg) return `<span class="guardado ${/Sin conexión/.test(autoguardadoMsg)?"gn":"gk"}" role="status">${esc(autoguardadoMsg)}</span>`;
+  /* El mensaje se clasifica para elegir el color: rojo (gr) para un rechazo de
+     permisos, que es el caso más grave y el que antes pasaba desapercibido;
+     aviso (gn) para el fallo de red. */
+  if(autoguardadoMsg){
+    const clase = /^No tienes permiso|^Esta auditoría la capturó otra cuenta/.test(autoguardadoMsg) ? "gr"
+                : (/Sin conexión/.test(autoguardadoMsg) ? "gn" : "gk");
+    return `<span class="guardado ${clase}" role="status">${esc(autoguardadoMsg)}</span>`;
+  }
   if(huella(A) === A.hist && hayAvance(A)) return `<span class="guardado gk" role="status">✓ Guardado</span>`;
   return "";
 }
@@ -1558,17 +1641,17 @@ document.addEventListener("click",async e=>{
       const r = await otroFolio();
       if(r === "cancelar") return renderHist();
       if(r === "retomar" || r === "guardarPendiente"){
-        if(r === "guardarPendiente" && !await guardar()){ msg = "No se guardó el folio: revisa fecha, proveedor y folio."; return renderHist(); }
+        if(r === "guardarPendiente" && !await guardar()){ msg = msgNoGuardado(); return renderHist(); }
         const l = (window._list||[]).find(x=>x.id===window._folioPendiente) || null;
         if(!l){ msg = "Ese folio ya no está disponible."; return renderHist(); }
         return elegirAbierto(l);
       }
       if(r === "nuevo" || r === false){
-        if(hayAvance(A) && !await guardar()){ msg = "No se guardó el folio: revisa fecha, proveedor y folio."; return renderHist(); }
+        if(hayAvance(A) && !await guardar()){ msg = msgNoGuardado(); return renderHist(); }
         A = blank(); msg = ""; vista = "nueva"; return render();
       }
       /* Guardar y empezar otro: el folio en pantalla se guarda y se abre uno nuevo. */
-      if(!await guardar()){ msg = "No se guardó el folio: revisa fecha, proveedor y folio."; return renderHist(); }
+      if(!await guardar()){ msg = msgNoGuardado(); return renderHist(); }
       desuscribirFolio();
       A = blank(); msg = "Folio guardado en el historial. Captura el siguiente."; vista = "nueva"; return render();
     }
@@ -1639,7 +1722,7 @@ document.addEventListener("click",async e=>{
          en blanco como si el anterior estuviera a salvo. */
       const ok = await guardar();
       if(!ok){
-        msg = "No se guardó el folio: revisa fecha, proveedor y folio.";
+        msg = msgNoGuardado();
         return render();
       }
       if(r === "guardarPendiente"){
@@ -1705,7 +1788,12 @@ document.addEventListener("click",async e=>{
       }
       return crearPDF(l,`Reporte del día ${d}`);
     }
-  }catch(err){ msg="No se pudo completar la acción: "+err.message; vista==="hist"?renderHist():render(); }
+  }catch(err){
+    /* Si guardar() ya explicó por qué no se pudo escribir (rechazo de permisos o
+       fallo de red), ese motivo es el útil y NO se pisa con un texto genérico. */
+    msg = rechazoGuardado || ("No se pudo completar la acción: " + ((err && err.message) || String(err)));
+    vista==="hist"?renderHist():render();
+  }
 });
 
 /* Al abandonar la página (cambiar de pestaña o cerrarla) se fuerza el guardado
