@@ -2291,16 +2291,34 @@ function pintarExtraccion(res, nombreArchivo){
   </div>`;
 }
 
+/* ¿La fila está TOTALMENTE vacía? Sin código, sin descripción y sin ninguna
+   cantidad (facturada, recibida o de anaquel). Las marcas internas de fusión
+   (`pid`, `_t`, `_m`) NO cuentan como dato: una fila que se creó en blanco y
+   luego pasó por normalizar() (que le asigna `pid`) sigue estando vacía. */
+function partidaVacia(p){
+  if(!p) return true;
+  return !["codigo","desc","fact","recib","realPV","realBR","real"].some(k=>String(p[k]??"").trim());
+}
+
 /* Vuelca lo confirmado en las partidas de la auditoría, sin tocar el archivo. */
 function aplicarExtraccion(){
   if(!facturaPendiente) return 0;
   const nuevas = facturaPendiente.partidas.map((x,i)=>({x,i}))
     .filter(({i})=>{
       const c = document.querySelector(`[data-x="usar"][data-j="${i}"]`);
-      return !c || c.checked;
+      /* La vista previa NO siempre está en pantalla (p. ej. al cargar el archivo
+         desde el Paso 1 el usuario confirma en el mismo lugar): sin casilla se
+         entiende que la partida se usa. */
+      return !c || c.type !== "checkbox" || c.checked;
     })
     .map(({x,i})=>{
-      const val=(k,def)=>{const el=document.querySelector(`[data-x="${k}"][data-j="${i}"]`);return el?el.value:def;};
+      const val=(k,def)=>{
+        const el=document.querySelector(`[data-x="${k}"][data-j="${i}"]`);
+        /* Solo cuenta un input REAL: el DOM mínimo de las pruebas devuelve un
+           nodo genérico para cualquier selector, y ese nodo no es la vista previa
+           en pantalla (p. ej. al cargar el archivo desde el Paso 1). */
+        return el && el.tagName === "INPUT" && typeof el.value === "string" ? el.value : def;
+      };
       /* cantidadTexto() garantiza TEXTO y el máximo de 12 caracteres que
          exigen las reglas de Firestore. Antes se usaba String(aNumero(...)||""),
          que convertía "0" en "" y dejaba pasar notaciones largas. */
@@ -2325,12 +2343,18 @@ function aplicarExtraccion(){
        `sicar` ya NO se agrega. */
     .map(x=>({codigo:x.codigo, desc:x.desc, fact:x.fact, recib:"", real:"", realPV:"", realBR:""}));
   if(!nuevas.length) return 0;
-  /* Se respeta el tope de 20 partidas que exigen las reglas de Firestore. */
+  /* Se respeta el tope de partidas que exigen las reglas de Firestore. */
   const libres = MAX_PARTIDAS - A.partidas.length;
   const van = nuevas.slice(0, Math.max(0,libres));
-  /* Si solo había la fila vacía inicial, se reemplaza en vez de sumar basura. */
-  const soloVacia = A.partidas.length===1 && !A.partidas[0].codigo && !A.partidas[0].desc && A.partidas[0].fact==="";
-  A.partidas = (soloVacia ? [] : A.partidas).concat(van);
+  /* NADA EN BLANCO: se descartan las partidas TOTALMENTE vacías que hubiera antes
+     de agregar las extraídas (la fila inicial de blank()/linea0(), o la que quedó
+     sin datos después de borrarle el contenido). Antes solo se reconocía la fila
+     inicial exacta (código/descripción/cantidad vacíos) y una con rastro (`pid`,
+     `_m`, o cantidades de PV/BR) sobrevivía como recuadro en blanco al final.
+     Nunca se toca una partida que tenga algún dato capturado. */
+  A.partidas = A.partidas.filter(p=>!partidaVacia(p)).concat(van);
+  /* Si no quedó nada (por ejemplo, el tope ya estaba lleno), se deja una fila
+     para poder seguir capturando. */
   if(!A.partidas.length) A.partidas = [linea0()];
   return van.length;
 }

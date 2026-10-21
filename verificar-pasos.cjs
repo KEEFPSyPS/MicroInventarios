@@ -530,6 +530,80 @@ vm.runInContext([
   "};"
 ].join("\n"), sandbox);
 
+/* Cada test que toca `A` o `vista` los devuelve a su estado inicial: el contexto
+   del vm es compartido por todo el archivo y, sin esto, un cambio se filtra al
+   siguiente test (ese efecto se detectó al agregar los tests del BUG 1). */
+function conA(fn) {
+  return () => {
+    const antes = vm.runInContext("JSON.stringify({ A: A, vista: vista })", sandbox);
+    const restaurar = () => vm.runInContext(
+      "(function(s){ const o = JSON.parse(s); A = normalizar(o.A); vista = o.vista; msg = ''; })(globalThis.__restaurar)",
+      Object.assign(sandbox, { __restaurar: antes })
+    );
+    try { return fn(); } finally { restaurar(); }
+  };
+}
+
+/* ============ BUG 1: la partida en blanco que queda al cargar un XML ========
+   Al cargar el XML (Paso 1 o "Cargar N partidas" del Paso 2), la partida inicial
+   de blank()/linea0() debe DESAPARECER si está totalmente vacía (sin código,
+   descripción ni cantidades). Si trae CUALQUIER dato, se conserva. Se usa el
+   contexto `vm` con el app.js REAL y los fixtures de tests/fixtures. */
+
+/* Corre un fragmento en el contexto de la app con un XML de fixture en __xml. */
+const conXml = (cuerpo) => JSON.parse(vm.runInContext(
+  "(function(){ try { return (function(){ " + cuerpo + " })(); }" +
+  " finally { facturaPendiente = null; } })()",
+  Object.assign(sandbox, { __xml: leerXML("cfdi-valido-a.xml") })
+));
+
+test("BUG 1 · cargar un XML en el Paso 1 quita la partida inicial vacía", conA(() => {
+  const r = conXml(
+    "A = blank();" +
+    "pintarExtraccion(extraerXML(globalThis.__xml), 'a.xml');" +
+    "const n = aplicarExtraccion();" +
+    "return JSON.stringify({ n: n, ps: A.partidas.map(p => ({c: p.codigo, d: p.desc})) });"
+  );
+  ok(r.n === 2, "se cargan las 2 partidas del XML: " + r.n);
+  ok(r.ps.length === 2, "quedan EXACTAMENTE 2 partidas (sin la fila en blanco): " + JSON.stringify(r.ps));
+  ok(r.ps.every(p => p.c && p.d), "ninguna partida quedó en blanco: " + JSON.stringify(r.ps));
+}));
+
+test("BUG 1 · un dato tecleado antes de cargar el XML: esa partida se conserva", conA(() => {
+  const r = conXml(
+    "A = blank(); A.partidas[0].codigo = 'MIA-1'; A.partidas[0].desc = 'a mano'; A.partidas[0].fact = '2';" +
+    "pintarExtraccion(extraerXML(globalThis.__xml), 'a.xml');" +
+    "const n = aplicarExtraccion();" +
+    "return JSON.stringify({ n: n, ps: A.partidas.map(p => ({c: p.codigo})) });"
+  );
+  ok(r.n === 2, "las 2 del XML se cargan: " + r.n);
+  ok(r.ps[0].c === "MIA-1", "la partida con datos del usuario sigue primero: " + JSON.stringify(r.ps));
+  ok(r.ps.length === 3, "quedan 3 (la del usuario + las 2 del XML): " + JSON.stringify(r.ps));
+}));
+
+test("BUG 1 · una fila vacía con rastro (pid, _m, PV/BR) tampoco sobrevive al XML", conA(() => {
+  const r = conXml(
+    "A = normalizar(blank());" +
+    "A._m = marcarCampo(A._m, 'desc', A.partidas[0].pid);" +
+    "A.partidas[0]._t = Date.now(); A.partidas[0].realPV = ''; A.partidas[0].realBR = '';" +
+    "pintarExtraccion(extraerXML(globalThis.__xml), 'a.xml');" +
+    "const n = aplicarExtraccion();" +
+    "return JSON.stringify({ n: n, ps: A.partidas.map(p => ({c: p.codigo})) });"
+  );
+  ok(r.n === 2, "se cargan las 2 partidas del XML: " + r.n);
+  ok(r.ps.length === 2, "la fila vacía (aunque tenga pid/_m) NO se queda: " + JSON.stringify(r.ps));
+}));
+
+test("BUG 1 · la auditoría del LOTE no nace con una partida en blanco", () => {
+  const r = JSON.parse(vm.runInContext(
+    "(function(){ const a = normalizar(auditoriaDesdeCFDI(extraerXML(globalThis.__xml)));" +
+    "  return JSON.stringify(a.partidas.map(p => ({c: p.codigo, d: p.desc}))); })()",
+    Object.assign(sandbox, { __xml: leerXML("cfdi-valido-a.xml") })
+  ));
+  ok(r.length === 2, "la auditoría del lote trae solo sus 2 partidas: " + JSON.stringify(r));
+  ok(r.every(p => p.c), "ninguna partida del lote va en blanco: " + JSON.stringify(r));
+});
+
 test("navegación por clics, guardado local y autoguardado", async () => {
   /* --- Historial: encabezado con Responsable (ya no Línea) ---
      renderHist() lee store.all() (en el test, getDocs devuelve vacío → tabla sin
