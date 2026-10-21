@@ -1,0 +1,15 @@
+# Normalización de finales de línea.
+#
+# Sin este archivo, con `core.autocrlf=true` (Windows) el árbol de trabajo puede
+# tener CRLF en unos archivos y LF en otros: el mismo commit se veía distinto
+# según la plataforma. Eso hacía que `hashContenido()` (scripts/actualizar-version-sw.mjs)
+# produjera versiones diferentes para el MISMO contenido y que `--check` no fuera
+# reproducible en CI. Con `eol=lf` el hash de contenido (que normaliza igual)
+# coincide en Windows, Linux y macOS.
+* text=auto eol=lf
+
+# Los binarios no se tocan.
+*.png binary
+*.ico binary
+*.jpg binary
+*.woff2 binary
