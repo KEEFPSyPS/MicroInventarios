@@ -56,6 +56,18 @@ jobs:
       - name: Lint (ESLint)
         run: npm run lint
 
+      # Dependencias de PRODUCCIÓN sin vulnerabilidades conocidas (firebase y
+      # librerías con SRI). `sharp` queda FUERA a propósito: está en
+      # optionalDependencies y solo lo usa `generar-iconos.mjs` en local; no se
+      # publica en el hosting (los iconos ya están generados en icons/). Ante una
+      # vulnerabilidad real se corrige la dependencia; no se silencia con
+      # `continue-on-error`.
+      - name: Auditoría de dependencias de producción (npm audit)
+        run: npm audit --omit=dev --omit=optional --audit-level=high
+
+      - name: sw.js al día con el contenido del shell (--check-content)
+        run: node scripts/actualizar-version-sw.mjs --check-content
+
       - name: Pruebas de flujo (node:test)
         run: npm test
 
