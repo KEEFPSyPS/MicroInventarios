@@ -360,7 +360,259 @@ test("estado viejo contra nuevo: el paso no retrocede y el folio no se pisa", as
   assert.equal(partida(final, "p1").recib, "8", "la partida del estado viejo sigue siendo válida");
 });
 
+/* ============ 7) FLUJO DE PANTALLA (BUG 2: PV/BR que "no se deja borrar") =====
+   Dos personas en el Paso 4 del MISMO folio, cada una en su dispositivo (relojes
+   desfasados +10 / −10 min). Se ejecuta el app.js REAL en un contexto `vm` con un
+   DOM mínimo y una "nube" compartida: el test teclea en los inputs (listener
+   `input` de la app), corre el autoguardado con su debounce y entrega a cada
+   pantalla el documento del servidor por su onSnapshot, como en producción.
+   Toda la comunicación entre reinos va por función (nunca por objetos JSON del
+   vm), para que la copia del documento sea la que vería el navegador. */
+const vm = require("node:vm");
+
+const estado = { doc: null };    /* documento único del folio (sin _m/_fb/_t) */
+let reloj = 1700000000000;       /* reloj base; cada cliente suma su desfase */
+
+/* Stubs de Firebase (mismo contexto vm que app.js). */
+const stubs = `
+const __db = { ruta: "auditorias" };
+const initializeApp = () => ({});
+const getFirestore = () => __db;
+const collection = () => ({});
+const getDocs = () => Promise.resolve({ docs: [] });
+const deleteDoc = () => Promise.resolve();
+const getAuth = () => ({});
+const signInWithEmailAndPassword = () => Promise.resolve();
+const signOut = () => Promise.resolve();
+const onAuthStateChanged = () => {};
+const setPersistence = () => Promise.resolve();
+const browserLocalPersistence = {}, browserSessionPersistence = {};
+const sendEmailVerification = () => Promise.resolve();
+const serverTimestamp = () => ({ __st: true });
+const doc = (db, id) => ({ ruta: "auditorias/" + id, id: id });
+globalThis.runTransaction = async (db, fn) => {
+  const tx = {
+    get: () => Promise.resolve({ exists: () => !!globalThis.__NUBE.doc, data: () => globalThis.__NUBE.doc }),
+    set: (_ref, d) => { globalThis.__NUBE.doc = d; }
+  };
+  return await fn(tx);
+};
+const onSnapshot = (ref, cb) => { globalThis.__SNAP = cb; return () => { globalThis.__SNAP = null; }; };
+const buscarRegistros = (registros) => (registros || []).map((registro) => ({ registro, partidas: [] }));
+const normalizarTexto = (s) => String(s == null ? "" : s).toLowerCase().trim();
+const firebaseConfig = { apiKey: "AIzaSyTEST", projectId: "microinventarios-test" };
+`;
+
+/* DOM mínimo: ids, más los selectores que usa el Paso 4. */
+const dom = `
+var __nodos = {};
+var __nodo = (id) => { if (__nodos[id]) return __nodos[id]; const n = Object.create(globalThis.__proto);
+  n.id = id; __nodos[id] = n; return n; };
+var document = {
+  getElementById: (id) => globalThis.__nodo(id),
+  querySelector: (sel) => { const m = String(sel).match(/data-([a-z]+)="([^"]*)"/);
+    return globalThis.__nodo(m ? "q:" + m[1] + "=" + m[2] : "q:" + sel); },
+  querySelectorAll: (sel) => { const m = String(sel).match(/data-i="(\\d+)"/);
+    return m ? [{ dataset: { i: m[1] } }] : []; },
+  addEventListener: (ev, fn) => { (globalThis.__handlers[ev] = globalThis.__handlers[ev] || []).push(fn); },
+  body: { classList: { add() {}, remove() {} } },
+  createElement: () => globalThis.__nodo("tmp")
+};
+var localStorage = { datos: {}, getItem: (k) => (k in localStorage.datos ? localStorage.datos[k] : null),
+  setItem: (k, v) => { localStorage.datos[k] = String(v); }, removeItem: (k) => { delete localStorage.datos[k]; } };
+var window = globalThis;
+`;
+
+/* Un dispositivo: la app real con su reloj (desfase en minutos) y su nube. */
+function dispositivo(usuario, desfase) {
+  let code = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8").replace(/^import[^;]+;$/gm, "");
+  const fusionJS = fs.readFileSync(path.join(__dirname, "..", "fusion.js"), "utf8").replace(/^export /gm, "");
+  const proto = { value: "", textContent: "", hidden: false, disabled: false, files: [], isConnected: true,
+    classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+    insertAdjacentHTML() {}, addEventListener() {}, getAttribute: () => "", setAttribute() {} };
+  Object.defineProperty(proto, "innerHTML", { get() { return this._html || ""; }, set(v) { this._html = v; } });
+  const timers = [];
+  const sb = {
+    console, JSON, Math, Number, String, Array, Object, Promise, Error, Reflect,
+    setInterval: () => 0, clearInterval: () => {},
+    setTimeout: (fn) => { timers.push(fn); return 0; },
+    clearTimeout: () => {},
+    /* Solo Date.now() va desfasado: el constructor queda real para que las
+       copias JSON no mezclen reinos (Date de este realm). */
+    Date: class extends Date { static now() { return reloj + desfase * 60000; } },
+    confirm: () => true, alert: () => {}, location: { reload() {} }, navigator: { onLine: true },
+    Blob: class {}, addEventListener: () => {}, removeEventListener: () => {},
+    DOMParser: function () { this.parseFromString = () => { throw new Error("sin XML"); }; },
+    __proto: proto, __NUBE: estado, __handlers: {}, __uid: usuario.uid, __email: usuario.email
+  };
+  sb.globalThis = sb;
+  vm.createContext(sb);
+  vm.runInContext(dom, sb);
+  vm.runInContext(fusionJS + "\n" + stubs + code, sb, { filename: "app.js" });
+  const ctx = (expr) => vm.runInContext(expr, sb);
+
+  const p = {
+    ctx,
+    /* Abre el folio en el Paso 4 (como elegirAbierto) y se suscribe en vivo. */
+    abrir(id) {
+      ctx("usuario = { uid: globalThis.__uid, email: globalThis.__email, emailVerified: true };");
+      ctx("vista = 'nueva'; msg = '';");
+      const d = { id, fecha: "2026-06-10", proveedor: "ACME", folio: "A-1001", email: usuario.email,
+        verificador: usuario.email, paso: 4, creado: 1700000000000,
+        partidas: [{ codigo: "A-1", desc: "Filtro", fact: "10", recib: "8", realPV: "", realBR: "", real: "" }] };
+      ctx("A = normalizar(" + JSON.stringify(d) + "); A.paso = 4; A.hist = huella(A); suscribirFolio(A.id);");
+      return p;
+    },
+    /* Tecla en un input del paso: dispara el MISMO listener de app.js. */
+    teclear(campo, valor) {
+      (sb.__handlers.input || []).forEach((fn) => fn({ target: { dataset: { i: "0", k: campo }, value: valor } }));
+      return p;
+    },
+    /* Corre el autoguardado pendiente (debounce) y espera a la transacción. */
+    async guardar() {
+      while (timers.length) {
+        const fn = timers.shift();
+        fn();
+        for (let k = 0; k < 20; k++) await new Promise((r) => setImmediate(r));
+      }
+      return p;
+    },
+    /* El servidor entrega a esta pantalla el documento actual (onSnapshot). */
+    snapshot() {
+      const cb = sb.__SNAP;
+      const d = estado.doc == null ? null : JSON.parse(JSON.stringify(estado.doc));
+      if (cb) cb({ exists: () => !!d, data: () => JSON.parse(JSON.stringify(d)) });
+      return p;
+    },
+    partida() { return JSON.parse(ctx("JSON.stringify(A.partidas[0])")); },
+    auto() { return ctx("autoguardadoMsg + ' | ' + rechazoGuardado"); }
+  };
+  return p;
+}
+
 /* ============ 6) NO copiar sellos ni rev del documento LEÍDO ============ */
+
+test("BUG 2 · DOS CLIENTES en el Paso 4: A escribe PV, B lo cambia y luego lo borra", async () => {
+  reloj = 1700000000000;
+  estado.doc = null;
+  const folio = "sim-" + Date.now().toString(36);
+
+  /* A (reloj +10 min) abre el folio y captura PV = 5. */
+  const a = dispositivo({ uid: "u-ana", email: ANA }, 10).abrir(folio);
+  a.teclear("realPV", "5");
+  await a.guardar();
+  assert.equal(estado.doc.partidas[0].realPV, "5", "el PV de A llega a Firestore: " + a.auto());
+
+  /* B (reloj −10 min) abre el MISMO folio y ve lo que hay en el servidor. */
+  const b = dispositivo({ uid: "u-beto", email: BETO }, -10).abrir(folio);
+  b.snapshot();
+  assert.equal(b.partida().realPV, "5", "B ve el PV que capturo A");
+
+  /* B cambia PV a 3. */
+  b.teclear("realPV", "3");
+  await b.guardar();
+  assert.equal(estado.doc.partidas[0].realPV, "3", "el cambio de PV de B llega a Firestore");
+  assert.equal(b.partida().realPV, "3", "la pantalla de B muestra 3: " + b.auto());
+  a.snapshot();
+  assert.equal(a.partida().realPV, "3", "A ve el PV cambiado por B");
+
+  /* B BORRA PV: en un input type=number eso llega como value "". */
+  b.teclear("realPV", "");
+  await b.guardar();
+  assert.equal(estado.doc.partidas[0].realPV, "", "el borrado de PV de B llega a Firestore");
+  assert.equal(estado.doc.partidas[0].real, "", "el total vuelve a quedar vacio");
+  assert.equal(b.partida().realPV, "", "la pantalla de B no revive el 5: " + b.auto());
+  a.snapshot();
+  assert.equal(a.partida().realPV, "", "A ve el PV borrado por B");
+
+  /* B escribe BR = 2 y despues la BORRA. */
+  b.teclear("realBR", "2");
+  await b.guardar();
+  assert.equal(estado.doc.partidas[0].realBR, "2", "el BR de B llega a Firestore");
+  b.teclear("realBR", "");
+  await b.guardar();
+  assert.equal(estado.doc.partidas[0].realBR, "", "el borrado de BR de B llega a Firestore");
+  assert.equal(b.partida().realBR, "", "la pantalla de B no revive el BR");
+  assert.equal(b.partida().realPV, "", "la pantalla de B no revive el PV");
+});
+
+test("BUG 2 · con el ECO en vivo del servidor: la pantalla del que borra no revive el valor", async () => {
+  reloj = 1700000000000;
+  estado.doc = null;
+  const folio = "eco-" + Date.now().toString(36);
+
+  /* A (reloj +10 min) captura PV = 5; B (reloj −10 min) lo abre y lo ve. */
+  const a = dispositivo({ uid: "u-ana", email: ANA }, 10).abrir(folio);
+  a.teclear("realPV", "5");
+  await a.guardar();
+  const b = dispositivo({ uid: "u-beto", email: BETO }, -10).abrir(folio);
+  b.snapshot();
+
+  /* B BORRA PV. Inmediatamente después, SU PROPIA escritura vuelve por su escucha
+     en vivo (copia con el sello del SERVIDOR, mayor que el reloj de B). */
+  b.teclear("realPV", "");
+  await b.guardar();
+  assert.equal(estado.doc.partidas[0].realPV, "", "el borrado llega a Firestore");
+  b.snapshot();
+  assert.equal(b.partida().realPV, "", "el eco del servidor NO repone el 5 en la pantalla de B: " + b.auto());
+
+  /* Y si B sigue guardando (por cualquier otro cambio), tampoco revive. */
+  b.teclear("realBR", "2");
+  await b.guardar();
+  b.snapshot();
+  assert.equal(estado.doc.partidas[0].realPV, "", "el PV sigue vacío en Firestore tras guardar BR");
+  assert.equal(b.partida().realPV, "", "el PV sigue vacío en la pantalla de B");
+});
+
+test("BUG 2 · A rectifica el PV y B (reloj atrasado) lo borra después: gana el borrado", async () => {
+  reloj = 1700000000000;
+  estado.doc = null;
+  const folio = "rect-" + Date.now().toString(36);
+
+  const b = dispositivo({ uid: "u-beto", email: BETO }, -10).abrir(folio);
+  const a = dispositivo({ uid: "u-ana", email: ANA }, 10).abrir(folio);
+  /* A (reloj adelantado) captura 7; B lo ve. */
+  a.teclear("realPV", "7");
+  await a.guardar();
+  b.snapshot();
+  assert.equal(b.partida().realPV, "7", "B ve el 7 de A");
+  /* B CORRIGE el PV a 4 (su reloj va atrás, pero su escritura es posterior). */
+  b.teclear("realPV", "4");
+  await b.guardar();
+  assert.equal(estado.doc.partidas[0].realPV, "4", "la corrección de B llega a Firestore");
+  a.snapshot();
+  assert.equal(a.partida().realPV, "4", "A ve la corrección de B");
+  /* A vuelve a escribir 7 y B, que lo había corregido, lo BORRA al final. */
+  a.teclear("realPV", "7");
+  await a.guardar();
+  b.teclear("realPV", "");
+  await b.guardar();
+  assert.equal(estado.doc.partidas[0].realPV, "", "el borrado final de B gana: " + b.auto());
+});
+
+test("BUG 2 · B teclea SIN haber recibido el valor de A (pantalla vieja): no queda un PV imposible", async () => {
+  reloj = 1700000000000;
+  estado.doc = null;
+  const folio = "viejo-" + Date.now().toString(36);
+
+  /* A (reloj +10 min) captura PV = 5. */
+  const a = dispositivo({ uid: "u-ana", email: ANA }, 10).abrir(folio);
+  a.teclear("realPV", "5");
+  await a.guardar();
+  /* B (reloj −10 min) abrió el folio ANTES: su pantalla no recibió el 5
+     (escucha caída o documento anterior), y teclea 3 en PV. */
+  const b = dispositivo({ uid: "u-beto", email: BETO }, -10).abrir(folio);
+  assert.equal(b.partida().realPV, "", "la pantalla de B aún no tiene el 5");
+  b.teclear("realPV", "3");
+  await b.guardar();
+  /* Lo que B tecleó a propósito (y marcó) es lo que vale: no se mezcla con un 5
+     que su pantalla nunca vio, y el total tiene que ser coherente con PV/BR. */
+  assert.equal(estado.doc.partidas[0].realPV, "3", "el PV tecleado por B llega a Firestore");
+  assert.equal(estado.doc.partidas[0].real, "3", "`real` es coherente con PV/BR (3, no 5)");
+});
+
+/* ============ 6) NO copiar sellos ni rev del documento LEÍDO ============ */
+
 test("el guardado NUNCA copia actualizadoEn ni rev del documento leído", async () => {
   const id = "sim-sellos";
   /* Documento con un rev ALTO y sellos claramente reconocibles. */

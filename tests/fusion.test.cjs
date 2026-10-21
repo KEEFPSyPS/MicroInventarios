@@ -206,6 +206,46 @@ test("firma() detecta cambios de contenido y de bajas", async () => {
   );
 });
 
+test("BUG 2 · A captura PV y B cambia solo BR: el total `real` debe sumar los dos", async () => {
+  const { fusionar } = await cargar();
+  const { marcarCampo } = await import("../fusion.js");
+  /* 1) A (reloj +10 min) capturó PV = 7; la fila nació sin BR. */
+  const trasA = fusionar(null, doc({
+    actualizadoEn: 1000, actualizado: 1000, paso: 4,
+    partidas: [partida({ realPV: "7", realBR: "", real: "7" })],
+    _m: marcarCampo(null, "realPV", "p1")
+  }), sello("ana@ejemplo.mx", 1000));
+  /* 2) B (reloj −10 min) captura BR = 3 y SOLO marca BR: del PV de A su pantalla
+     puede no saber nada. Las dos capturas valen y `real` es la suma. */
+  const final = fusionar(trasA, doc({
+    actualizadoEn: 900, actualizado: 900, paso: 4,
+    partidas: [partida({ realPV: "", realBR: "3", real: "3" })],
+    _m: marcarCampo(null, "realBR", "p1")
+  }), sello("beto@ejemplo.mx", 900));
+  assert.equal(final.partidas[0].realPV, "7", "el PV de A se conserva");
+  assert.equal(final.partidas[0].realBR, "3", "el BR de B se guarda");
+  assert.equal(final.partidas[0].real, "10", "`real` suma PV+BR (no se queda con el parcial de B)");
+});
+
+test("BUG 2 · B corrige el BR con su reloj atrasado (después de A): su corrección gana", async () => {
+  const { fusionar } = await cargar();
+  const { marcarCampo } = await import("../fusion.js");
+  /* A (reloj +10 min) escribe BR = 3. */
+  const trasA = fusionar(null, doc({
+    actualizadoEn: 1000, actualizado: 1000, paso: 4,
+    partidas: [partida({ realPV: "", realBR: "3", real: "3" })],
+    _m: marcarCampo(null, "realBR", "p1")
+  }), sello("ana@ejemplo.mx", 1000));
+  /* B (reloj −10 min) lo CORRIGE a 5 después; su reloj marca 900 (< 1000). */
+  const final = fusionar(trasA, doc({
+    actualizadoEn: 900, actualizado: 900, paso: 4,
+    partidas: [partida({ realPV: "", realBR: "5", real: "5" })],
+    _m: marcarCampo(null, "realBR", "p1")
+  }), sello("beto@ejemplo.mx", 900));
+  assert.equal(final.partidas[0].realBR, "5", "la corrección de B gana aunque su reloj vaya atrás");
+  assert.equal(final.partidas[0].real, "5");
+});
+
 test("documentos sin partidas o con partidas nulas no rompen la fusión", async () => {
   const { fusionar } = await cargar();
   const out = fusionar(null, null, sello("ana@ejemplo.mx", 5));
