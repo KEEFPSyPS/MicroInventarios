@@ -5,10 +5,22 @@ un folio (a mano o desde el XML/PDF de la factura, o **varios XML a la vez**, un
 factura), dividir el conteo en anaquel entre **PV** y **BR**, verificar hallazgos y
 generar reportes PDF por folio o por día.
 
-Funciona **instalada** en Android y iOS, y **offline** para abrir la app (los datos en
-vivo de Firestore siempre requieren red). No hay backend propio: el cliente habla
+Funciona **instalada** en Android y iOS. No hay backend propio: el cliente habla
 directo con **Cloud Firestore** y **Firebase Authentication**, protegido por reglas de
 seguridad del lado del servidor.
+
+### Qué se puede hacer sin conexión (y qué no)
+
+| Sin red | ¿Funciona? | Por qué |
+| --- | --- | --- |
+| Abrir la app después de haberla usado con red | **Sí** | El Service Worker precachea el shell y lo sirve desde caché. |
+| Abrir la app **recién instalada**, sin haberla usado nunca con red | **No** | Las dependencias (Firebase ESM en `www.gstatic.com`, pdf.js/jsPDF de `cdnjs`, tipografías) solo entran a la caché la primera vez que se cargan con red (`sw.js`, `SWR_HOSTS`/`install`). |
+| Leer o capturar folios | **No** | Los datos van siempre a Firestore (`NO_CACHE_HOSTS` en `sw.js`): no hay caché offline de datos. El aviso «Sin conexión» aparece al guardar y el respaldo local (localStorage) conserva el avance. |
+| Generar el PDF | **Solo** si las librerías del CDN ya se cargaron en esa sesión | Se generan en el navegador, pero dependen de jsPDF/pdf.js del CDN. |
+
+> El respaldo de emergencia en `localStorage` evita perder lo capturado si se corta
+> la red o se cierra la pestaña, pero **no** sustituye la escritura en Firestore: hay que
+> volver a tener red para que el folio quede en la nube.
 
 ---
 
@@ -41,9 +53,6 @@ La app guía al encargado por **cinco pasos**:
    existencia total contada). El **Verificador** se toma solo de tu sesión y se muestra
    en solo lectura, igual que el Responsable del Paso 1.
 5. **Hallazgos y reporte** — diferencias calculadas y generación del PDF.
-
-Cada cambio se **autoguarda** (respaldo local inmediato + escritura remota con retardo)
-para que cerrar la pestaña por error no pierda el conteo.
 
 Cada cambio se **autoguarda** (respaldo local inmediato + escritura remota con retardo)
 para que cerrar la pestaña por error no pierda el conteo.
@@ -184,6 +193,16 @@ autenticación con Firebase (`FIREBASE_SERVICE_ACCOUNT` o `FIREBASE_TOKEN`).
 > importarlo) falla con un error claro si el archivo está mal formado, evitando publicar
 > un sitio sin configuración.
 
+### Qué se publica desde dónde
+
+- **Firebase Hosting** es el destino principal. Solo ahí se aplican las **cabeceras**
+  de `firebase.json` (CSP de solo reporte, `X-Content-Type-Options`, `Referrer-Policy`,
+  `Permissions-Policy`, `Cache-Control`) y el hook `predeploy` que versiona `sw.js`.
+- **GitHub Pages** (si se usa para pruebas) sirve el contenido del repositorio **tal
+  cual**: no lee `firebase.json`, así que **no** entrega la CSP ni las cabeceras de
+  seguridad, ni ejecuta el `predeploy`. Útil para revisar la interfaz; no es equivalente
+  al sitio publicado.
+
 ## Integración continua (GitHub Actions)
 
 El workflow `.github/workflows/ci.yml` corre en **cada push y pull request**:
@@ -222,8 +241,12 @@ forma `h<hash12>-<commit>`.
 - `firebase.json` lo ejecuta como **`predeploy`** de Hosting, así que cualquier
   `firebase deploy --only hosting` versiona el SW automáticamente **antes** de subir.
 - Manualmente: `npm run build:sw`.
-- En CI, `node scripts/actualizar-version-sw.mjs --check` falla si `sw.js` quedaría
-  desactualizado (útil para exigir que el SW esté versionado en cada PR).
+- En CI, `node scripts/actualizar-version-sw.mjs --check-content` compara SOLO el hash
+  de contenido (12 hex) y falla si `sw.js` no corresponde al shell. Es el modo
+  reproducible: `--check` incluye el commit de git, que cambia en cada push aunque la app
+  no cambie. El hash se calcula sobre el texto con finales de línea **LF** (y
+  `.gitattributes` fuerza `eol=lf` en el checkout), así que el mismo contenido da la
+  misma versión en Windows, Linux y macOS.
 
 **Por qué invalida la caché antigua:** al cambiar `VERSION`, el nombre de la caché cambia
 (`microinventarios-<VERSION>`). El evento `install` del SW crea esa caché nueva y
