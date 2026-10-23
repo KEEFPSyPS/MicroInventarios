@@ -54,6 +54,7 @@ jobs:
           node --check tests/simultaneo.test.cjs
           node --check tests/hosting-ignore.test.cjs
           node --check tests/freno-predeploy.test.cjs
+          node --check tests/version-pie.test.cjs
           node --check scripts/freno-predeploy.mjs
 
       - name: Lint (ESLint)

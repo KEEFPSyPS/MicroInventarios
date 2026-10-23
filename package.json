@@ -8,7 +8,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test verificar-pasos.cjs tests/busqueda.test.cjs tests/fusion.test.cjs tests/hosting-ignore.test.cjs tests/freno-predeploy.test.cjs",
+    "test": "node --test verificar-pasos.cjs tests/busqueda.test.cjs tests/fusion.test.cjs tests/hosting-ignore.test.cjs tests/freno-predeploy.test.cjs tests/version-pie.test.cjs",
     "test:rules": "firebase emulators:exec --only firestore \"node --test tests/firestore.rules.test.cjs tests/simultaneo.test.cjs\"",
     "serve": "npx --yes serve .",
     "lint": "eslint .",

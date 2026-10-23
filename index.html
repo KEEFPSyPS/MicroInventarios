@@ -72,6 +72,16 @@
 
 <script type="module" src="./app.js"></script>
 
+<!-- ===== Pie: versión en curso (la pinta pwa.js leyendo su propio ?v del SW). -->
+<!-- Sirve para que cada persona confirme QUÉ versión tiene cargada antes y
+     después de un despliegue. Texto discreto pero legible y accesible. -->
+<footer class="pie-version">
+  <p>
+    Versión
+    <span id="appVersion" role="status" aria-live="polite" aria-atomic="true">cargando…</span>
+  </p>
+</footer>
+
 <!-- ===== PWA: avisos y diálogo de instalación (script aislado, no módulo) ===== -->
 <div id="pwaBanner" role="status" aria-live="polite" aria-hidden="true">
   <span>Hay una versión nueva</span>

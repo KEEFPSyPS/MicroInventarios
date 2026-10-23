@@ -10,6 +10,8 @@
  * - Actualización controlada: si hay un SW nuevo esperando, la página muestra
  *   un aviso "Hay una versión nueva · Actualizar" y llama a skipWaiting.
  * - Sin conexión: sirve el shell en caché; la página muestra el aviso.
+ * - `GET_VERSION` por mensaje y, además, `./sw.js` se puede pedir por red para
+ *   que la página pinte la versión en curso en el pie (lo hace pwa.js).
  *
  * NOTA: `VERSION` NO se edita a mano. Lo deriva del contenido del shell el
  * script scripts/actualizar-version-sw.mjs, que corre en `predeploy` (ver
@@ -17,7 +19,7 @@
  * index.html/styles.css/app.js produce una versión nueva automáticamente.
  * ======================================================================== */
 
-const VERSION = "h7973ff578d86-27cf3ad";
+const VERSION = "h54e3df2f2eac-a235740";
 const CACHE = "microinventarios-" + VERSION;
 
 /* App shell: rutas relativas para funcionar también en subcarpetas. */

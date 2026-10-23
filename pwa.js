@@ -8,6 +8,7 @@
  * - En iOS/Safari (sin beforeinstallprompt) muestra un aviso con instrucciones.
  * - Aviso de "nueva versión" (skipWaiting + recarga controlada).
  * - Aviso de "sin conexión".
+ * - Versión en curso en el pie de página (lee el VERSION de ./sw.js).
  * ======================================================================== */
 (function () {
   "use strict";
@@ -207,11 +208,46 @@
   window.addEventListener("offline", pintarConexion);
 
   /* =======================================================================
-   * 6) Arranque
+   * 6) Versión cargada (pie de página)
+   * ----------------------------------------------------------------------
+   * Muestra el `VERSION` del service worker que está sirviendo ESTA página,
+   * para que cada persona pueda confirmar qué versión tiene antes y después
+   * de un despliegue ("Versión h0123456789ab-abcdef1").
+   *
+   * Se pide `./sw.js?v=<aleatorio>` (sin caché del navegador ni del SW: no
+   * está precacheado y sólo se sirven GET de red para no-shell) y se lee con
+   * una expresión regular la línea `const VERSION = "..."`. Si algo falla se
+   * muestra "no disponible": nunca se inventa una versión.
+   * ==================================================================== */
+  var versionEl = document.getElementById("appVersion");
+
+  function pintarVersion(texto) {
+    if (versionEl) versionEl.textContent = texto;
+  }
+
+  function cargarVersion() {
+    if (!versionEl) return;
+    fetch("./sw.js?v=" + Date.now(), { cache: "no-store" })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.text();
+      })
+      .then(function (texto) {
+        var m = texto.match(/const VERSION = "([^"]+)"/);
+        pintarVersion(m ? m[1] : "no disponible");
+      })
+      .catch(function () {
+        pintarVersion("no disponible");
+      });
+  }
+
+  /* =======================================================================
+   * 7) Arranque
    * ==================================================================== */
   registrarSW();
   evaluarInstalacion();
   ofrecerIOS();
   pintarConexion();
+  cargarVersion();
 })();
 
