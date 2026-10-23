@@ -7,6 +7,8 @@
  *   (beforeinstallprompt) y lo OCULTA para siempre en app instalada.
  * - En iOS/Safari (sin beforeinstallprompt) muestra un aviso con instrucciones.
  * - Aviso de "nueva versión" (skipWaiting + recarga controlada).
+ * - registration.update() al volver a primer plano (y cada 5 min con la
+ *   pestaña visible) para que las pestañas viejas vean la versión nueva.
  * - Aviso de "sin conexión".
  * - Versión en curso en el pie de página (lee el VERSION de ./sw.js).
  * ======================================================================== */
@@ -66,6 +68,59 @@
   }
 
   function mostrarBanner() { if (banner) banner.setAttribute("aria-hidden", "false"); }
+
+  /* =======================================================================
+   * 1b) Empujón de actualización (pestañas viejas)
+   * ----------------------------------------------------------------------
+   * El navegador solo busca un sw.js nuevo al navegar o cada ~24 h. Una
+   * pestaña que queda abierta días (el caso del turno) nunca se enteraba de
+   * una versión nueva. Aquí se pide `registration.update()`:
+   *   - al volver a primer plano (visibilitychange → visible) y al recuperar
+   *     la conexión, que es justo cuando la persona vuelve a trabajar;
+   *   - cada PWA_REVISION_MS mientras la pestaña sigue visible.
+   *
+   * NO recarga nada: si aparece una versión nueva, se mantiene el BANNER de
+   * siempre ("Hay una versión nueva · Actualizar") y la persona decide. Nunca
+   * se fuerza la recarga con cambios sin guardar. Además, update() no depende
+   * del foco en la rama de visibilidad, así que el intervalo se detiene con la
+   * pestaña oculta para no gastar datos ni batería.
+   * ==================================================================== */
+  var PWA_REVISION_MS = 5 * 60 * 1000; // 5 min
+  var revisando = false;
+  var relojRevision = null;
+
+  function revisarVersion() {
+    if (!swReg || revisando) return;
+    revisando = true;
+    /* Si no hay red, update() rechaza: no es un error que haya que mostrar. */
+    Promise.resolve(swReg.update())
+      .catch(function () {})
+      .then(function () {
+        revisando = false;
+        if (swReg && swReg.waiting) mostrarBanner();
+      });
+  }
+
+  function arrancarReloj() {
+    pararReloj();
+    relojRevision = setInterval(revisarVersion, PWA_REVISION_MS);
+  }
+
+  function pararReloj() {
+    if (relojRevision !== null) {
+      clearInterval(relojRevision);
+      relojRevision = null;
+    }
+  }
+
+  function alCambiarVisibilidad() {
+    if (document.visibilityState === "visible") {
+      revisarVersion();
+      arrancarReloj();
+    } else {
+      pararReloj();   // en segundo plano no se gasta red ni batería
+    }
+  }
 
   if (bannerBtn) {
     bannerBtn.addEventListener("click", function () {
@@ -249,5 +304,12 @@
   ofrecerIOS();
   pintarConexion();
   cargarVersion();
+
+  /* Empujón de actualización: al volver a primer plano, al recuperar red y
+     cada PWA_REVISION_MS con la pestaña visible. Sin recargas automáticas. */
+  if (document.addEventListener) document.addEventListener("visibilitychange", alCambiarVisibilidad);
+  window.addEventListener("online", revisarVersion);
+  window.addEventListener("focus", revisarVersion);
+  if (document.visibilityState !== "hidden") arrancarReloj();
 })();
 
