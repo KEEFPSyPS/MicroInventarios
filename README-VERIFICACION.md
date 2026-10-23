@@ -138,6 +138,45 @@ Deja rastro en la salida (`⚠️ freno de predeploy OMITIDO`) y hay que anotarl
 el registro del turno. Para comprobar el freno sin desplegar:
 `node scripts/freno-predeploy.mjs`.
 
+#### Si `sw.js` quedó modificado después de un despliegue
+
+El segundo `predeploy` es `node scripts/actualizar-version-sw.mjs`, que **reescribe
+`const VERSION` en `sw.js`** con el hash del contenido. Por eso, al terminar
+cualquier despliegue, `git status` muestra `M sw.js`: no es un error ni un cambio
+manual, es el versionado automático que el deploy acaba de necesitar.
+
+Como el freno exige el árbol limpio, el **siguiente** despliegue abortaría con
+«hay 1 cambio(s) sin commitear: M sw.js». La forma correcta de seguir:
+
+```powershell
+# 1) asegurarse de que el árbol solo tiene ese cambio
+git status --porcelain
+
+# 2) commitear la versión que produjo el despliegue anterior
+git add sw.js
+git commit -m "chore(sw): versiona el shell con la version desplegada"
+
+# 3) publicar el commit (el freno exige main == origin/main)
+git push origin main
+
+# 4) comprobar el freno ANTES de desplegar: debe terminar con
+#    "freno: OK, se puede desplegar." y salir con código 0
+node scripts/freno-predeploy.mjs
+
+# 5) desplegar. El predeploy volverá a subir la VERSION (incluye el SHA del
+#    commit) y dejará sw.js modificado otra vez: es lo esperado.
+firebase deploy --only hosting
+```
+
+Requisitos de `firebase deploy`: tener `firebase-tools` instalado
+(`npm i -g firebase-tools`) y la sesión abierta (`firebase login`). El comando se
+lanza desde la raíz del repositorio.
+
+Si lo que buscas es que `sw.js` quede limpio **sin** desplegar (por ejemplo, tras
+un despliegue cancelado), basta con revertirlo a la versión del commit:
+`git checkout -- sw.js` (o `git restore sw.js`). Nunca lo edites a mano.
+
+
 
 ## Límites que imponen las reglas
 
