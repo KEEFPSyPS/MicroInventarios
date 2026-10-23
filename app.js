@@ -99,6 +99,29 @@ function esFolioBorrado(err){
 /* Mensaje de último recurso cuando el fallo no se puede clasificar. Es distinto
    al de permisos a propósito: aquí el consejo es revisar la conexión. */
 const AVISO_RED = "No se pudo guardar en la nube: revisa tu conexión; los cambios quedan solo en este dispositivo.";
+/* Aviso de TOPE DE PARTIDAS. Es distinto de permisos y de red: la conexión y el
+   permiso funcionan, lo que no cabe es la cantidad de partidas. Sin este texto,
+   el rechazo de las reglas (`partidas.size() <= MAX_PARTIDAS`) se mostraba como
+   «No tienes permiso…» y llevaba a revisar cuentas y correos sin motivo. */
+function avisoPartidas(partidas){
+  return "Este folio tiene " + partidas.length + " partidas y el límite es " + MAX_PARTIDAS + " por auditoría: "
+       + "no se guardó en la nube. Borra " + (partidas.length - MAX_PARTIDAS)
+       + " partida(s) (o revisa el aviso de abajo) y vuelve a guardar; tu avance queda solo en este dispositivo.";
+}
+/* ¿El error que devolvió el servidor es el tope de partidas? Se detecta por la
+   consulta que falló, que viaja en `err.cause` (store.save() envuelve el fallo
+   original) y, en segundo lugar, en el propio mensaje. Nunca por el texto del aviso
+   que se le muestra a la persona: ese ya viene traducido a español. */
+function esPorTopeDePartidas(err, a){
+  const causa = err && err.cause;
+  const detalle = [(err && err.message) || "", (causa && causa.message) || ""].join(" ");
+  if(/partidas\.size|partidasValidas|maxPartidas/i.test(detalle)) return true;
+  /* Red de seguridad: si el documento que se intentó enviar ya supera el tope, el
+     rechazo solo puede venir de ahí (el cliente no debería haberlo enviado). */
+  const ps = Array.isArray(a && a.partidas) ? a.partidas : [];
+  return ps.length > MAX_PARTIDAS;
+}
+
 function motivoPermiso(err){
   const detalle = (err && err.message) || (err && err.cause && err.cause.message) || "";
   /* El caso «otra cuenta» ya trae su propia explicación (y el correo del autor):
@@ -663,6 +686,9 @@ const MAX_LOTE_ARCHIVOS = 20, MAX_LOTE_MB = 5;
    que el cotejo automático no pudo detectar. */
 const AVISO_COTEJO_FALLIDO = "No se pudo comprobar contra lo ya guardado; revisa posibles duplicados en el Historial.";
 let avisoLimite = false;
+/* Partidas de la factura leída que NO entraron por el tope (ver aplicarExtraccion).
+   Se usa para decir cuántas se quedaron fuera; si no hay tope de por medio, es 0. */
+let facturaRecortada = 0;
 
 /* Ajusta el documento al esquema que exigen las reglas de Firestore.
    Motivo: la app escribe con setDoc(), que REEMPLAZA el documento entero. Si al
@@ -798,6 +824,17 @@ async function guardar(){
      tocar el campo, el paso que acaba de cerrar ya queda con el correo de la sesión
      guardado (y sale así en el PDF). Solo rellena si estaba vacío. */
   sincronizarVerificador();
+  /* Tope de partidas: si el folio en pantalla ya trae más de las que caben, NO se
+     envía (las reglas lo rechazarían con un permission-denied que parecía de
+     permisos o de red). Se avisa con las cifras y el trabajo sigue en local. */
+  const partidasEnPantalla = Array.isArray(A.partidas) ? A.partidas.length : 0;
+  if(partidasEnPantalla > MAX_PARTIDAS){
+    rechazoGuardado = avisoPartidas(A.partidas);
+    autoguardadoMsg = rechazoGuardado;
+    actualizarIndicador();
+    respaldoLocal();
+    return false;
+  }
   A = normalizar(A);
   A.paso = Math.max(A.paso, 1);
   /* Sin sesión no se puede escribir: las reglas exigen uid y email del token.
@@ -838,7 +875,9 @@ async function guardar(){
       actualizarIndicador();
       return false;
     }
-    if(problemaDePermiso(err))                rechazoGuardado = motivoPermiso(err);
+    if(problemaDePermiso(err))                rechazoGuardado = esPorTopeDePartidas(err, A)
+                                                               ? avisoPartidas(A.partidas)
+                                                               : motivoPermiso(err);
     else if(pareceBloqueo(err))               rechazoGuardado = firebaseError(err);
     else if(detalle && !/^Firebase|^Error de Firebase/.test(detalle)) rechazoGuardado = detalle;
     else                                      rechazoGuardado = AVISO_RED;
@@ -944,8 +983,9 @@ async function autoguardar(){
   }catch(err){
     /* Red de seguridad: guardar() ya no debería lanzar, pero si algo se escapa no
        puede romper la captura ni perderse el respaldo local. Se clasifica igual. */
-    rechazoGuardado = problemaDePermiso(err) ? motivoPermiso(err)
-                     : (pareceBloqueo(err) ? firebaseError(err) : AVISO_RED);
+    rechazoGuardado = problemaDePermiso(err)
+                        ? (esPorTopeDePartidas(err, A) ? avisoPartidas(A.partidas) : motivoPermiso(err))
+                        : (pareceBloqueo(err) ? firebaseError(err) : AVISO_RED);
     autoguardadoMsg = rechazoGuardado;
     return false;
   }finally{
@@ -1008,7 +1048,7 @@ function textoIndicador(){
      permisos, que es el caso más grave y el que antes pasaba desapercibido;
      aviso (gn) para el fallo de red. */
   if(autoguardadoMsg){
-    const clase = /^No tienes permiso|^Esta auditoría la capturó otra cuenta/.test(autoguardadoMsg) ? "gr"
+    const clase = /^No tienes permiso|^Esta auditoría la capturó otra cuenta|^Este folio tiene/.test(autoguardadoMsg) ? "gr"
                 : (/Sin conexión/.test(autoguardadoMsg) ? "gn" : "gk");
     return `<span class="guardado ${clase}" role="status">${esc(autoguardadoMsg)}</span>`;
   }
@@ -1808,8 +1848,14 @@ document.addEventListener("click",async e=>{
   try{
     if(b.id==="aplicarFact"){
       const n = aplicarExtraccion();
+      /* Si la factura traía más partidas de las que caben, se avisa AHORA: quedarse
+         en silencio hacía que el folio pareciera completo y el guardado chocara
+         después con el tope sin explicación. */
+      const sobrantes = facturaRecortada;
       facturaPendiente = null;
+      facturaRecortada = 0;
       msg = n ? `Se cargaron ${n} partidas desde la factura. No se guardó ninguna copia del archivo.`
+              + (sobrantes ? ` Atención: la factura traía ${n + sobrantes} partidas y solo caben ${MAX_PARTIDAS} por auditoría; ${sobrantes} no se cargaron.` : "")
               : "No se cargó ninguna partida: revisa que el código y la cantidad sean válidos.";
       programarAutoguardado();  /* las partidas cargadas se conservan aunque se cierre la pestaña */
       return render();
@@ -1819,7 +1865,7 @@ document.addEventListener("click",async e=>{
       msg = "Archivo descartado. No se guardó nada.";
       return render();
     }
-    if(b.id==="nNueva"){vista="nueva";return render();}
+    if(b.id==="nNueva"){vista="nueva";facturaRecortada=0;return render();}
     /* Empezar una auditoría desde el historial: evita el viaje por la pestaña
        "Auditoría del día" cuando el encargado ya está trabajando en el historial.
        Si hay un folio a medias en pantalla, se pasa por el mismo diálogo del botón
@@ -2302,6 +2348,7 @@ function partidaVacia(p){
 
 /* Vuelca lo confirmado en las partidas de la auditoría, sin tocar el archivo. */
 function aplicarExtraccion(){
+  facturaRecortada = 0;
   if(!facturaPendiente) return 0;
   const nuevas = facturaPendiente.partidas.map((x,i)=>({x,i}))
     .filter(({i})=>{
@@ -2345,14 +2392,23 @@ function aplicarExtraccion(){
   if(!nuevas.length) return 0;
   /* Se respeta el tope de partidas que exigen las reglas de Firestore. */
   const libres = MAX_PARTIDAS - A.partidas.length;
-  const van = nuevas.slice(0, Math.max(0,libres));
+  const van = nuevas.slice(0, libres);
+  /* Cuántas se quedaron fuera por el tope: se avisa al confirmar (ver el listener de
+     "aplicarFact"), porque recortar en silencio dejaba el folio incompleto. */
+  facturaRecortada = nuevas.length - van.length;
   /* NADA EN BLANCO: se descartan las partidas TOTALMENTE vacías que hubiera antes
      de agregar las extraídas (la fila inicial de blank()/linea0(), o la que quedó
      sin datos después de borrarle el contenido). Antes solo se reconocía la fila
      inicial exacta (código/descripción/cantidad vacíos) y una con rastro (`pid`,
      `_m`, o cantidades de PV/BR) sobrevivía como recuadro en blanco al final.
      Nunca se toca una partida que tenga algún dato capturado. */
-  A.partidas = A.partidas.filter(p=>!partidaVacia(p)).concat(van);
+  const antes = A.partidas.filter(p=>!partidaVacia(p));
+  /* Se construye una lista NUEVA en vez de reasignar la que ya está en `A.partidas`
+     antes de leerla: así las partidas previas siguen ahí y solo se les añaden las
+     nuevas (antes se hacía `A.partidas = A.partidas.filter(...).concat(van)` en una
+     sola expresión, y lo que quedaba era solo la lista filtrada). */
+  for(const x of van) antes.push(x);
+  A.partidas = antes;
   /* Si no quedó nada (por ejemplo, el tope ya estaba lleno), se deja una fila
      para poder seguir capturando. */
   if(!A.partidas.length) A.partidas = [linea0()];
@@ -2393,8 +2449,9 @@ function claveGuardadaDe(cabecera){
 }
 
 /* Convierte las partidas crudas del CFDI al esquema completo que exigen las reglas
-   (todos los campos presentes, cantidades como texto) y respeta el tope de
-   MAX_PARTIDAS. Devuelve [] si no queda ninguna partida válida (código y cantidad>0). */
+   (todos los campos presentes, cantidades como texto). Devuelve TODAS las partidas
+   válidas (código y cantidad>0); el tope lo aplica quien llama, para poder avisar
+   cuántas se quedaron fuera. */
 function partidasDeCFDI(crudas){
   return (crudas||[])
     .map(x=>({
@@ -2403,8 +2460,7 @@ function partidasDeCFDI(crudas){
       fact:   cantidadTexto(x.fact),
       recib:  "", real: "", realPV: "", realBR: ""
     }))
-    .filter(x=>x.codigo && aNumero(x.fact)>0)
-    .slice(0, MAX_PARTIDAS);
+    .filter(x=>x.codigo && aNumero(x.fact)>0);
 }
 
 /* Arma la auditoría NUEVA a partir de un CFDI ya leído. El responsable sale de la
@@ -2417,7 +2473,12 @@ function auditoriaDesdeCFDI(res){
   a.proveedor = String(cab.proveedor||"");
   a.folio = String(cab.folio||"");
   a.email = (usuario && usuario.email) || "";
-  const partes = partidasDeCFDI(res.partidas);
+  /* El tope se aplica aquí (y no en partidasDeCFDI) para poder decir en el resumen
+     cuántas partidas de la factura no se cargaron. Antes se recortaban en silencio y
+     el folio quedaba incompleto sin que nadie lo supiera. */
+  const todas = partidasDeCFDI(res.partidas);
+  const partes = todas.slice(0, MAX_PARTIDAS);
+  if(todas.length > MAX_PARTIDAS) a.sobrantes = todas.length - MAX_PARTIDAS;
   a.partidas = partes.length ? partes : [linea0()];
   const cabeceraCompleta = !!(a.fecha && String(a.proveedor).trim() && String(a.folio).trim());
   a.paso = (partes.length && cabeceraCompleta) ? 2 : 1;
@@ -2471,12 +2532,16 @@ async function procesarLoteXML(archivos){
       omitidos.push({nombre, motivo: (err && err.message) || "no se pudo leer"});
       continue;
     }
-    /* (3) Sin partidas: se omite y NUNCA se guarda (así lo pidió el usuario). */
-    const partes = partidasDeCFDI(res.partidas);
-    if(!partes.length){
+    /* (3) Sin partidas: se omite y NUNCA se guarda (así lo pidió el usuario).
+       Si la factura trae MÁS partidas que el tope, se guarda recortada pero se AVISA
+       con el número exacto: antes el recorte era silencioso y el folio quedaba
+       incompleto sin que la persona lo supiera (y sin poder borrar algo que no veía). */
+    const todas = partidasDeCFDI(res.partidas);
+    if(!todas.length){
       omitidos.push({nombre, motivo:"sin partidas: no se guardó"});
       continue;
     }
+    res.partidasExcedidas = todas.length > MAX_PARTIDAS ? todas.length - MAX_PARTIDAS : 0;
     /* (4) Duplicado dentro del lote: se omite para no contar dos veces el ajuste. */
     const clave = claveFacturaDe(res.cabecera);
     if(vistas.has(clave)){
@@ -2499,14 +2564,14 @@ async function procesarLoteXML(archivos){
     a.actualizado = Date.now();
     try{
       await store.save(JSON.parse(JSON.stringify(a)));
-      guardados.push({nombre, folio:a.folio, proveedor:a.proveedor, paso:a.paso});
+      guardados.push({nombre, folio:a.folio, proveedor:a.proveedor, paso:a.paso, sobrantes:res.partidasExcedidas||0});
     }catch(err){
       omitidos.push({nombre, motivo:(err && err.message) || "no se pudo guardar"});
     }
   }
   /* Resumen en la región aria-live (#facturaMsg) que ya está en el HTML. */
   if(caja){
-    const filasG = guardados.map(g=>`<li><strong>${esc(g.folio||"sin folio")}</strong> · ${esc(g.proveedor||"sin proveedor")} <span class="hint">(Paso ${g.paso})</span></li>`).join("");
+    const filasG = guardados.map(g=>`<li><strong>${esc(g.folio||"sin folio")}</strong> · ${esc(g.proveedor||"sin proveedor")} <span class="hint">(Paso ${g.paso}${g.sobrantes?` · ${g.sobrantes} partida(s) no cupieron`:""})</span></li>`).join("");
     const filasO = omitidos.map(o=>`<li>${esc(o.nombre)}: <strong>${esc(o.motivo)}</strong></li>`).join("");
     caja.innerHTML = `<div class="card mt-lg ${guardados.length?"v-ok":"v-bad"}">
       <p class="hint mb-s"><strong>${guardados.length} de ${n} XML guardados</strong> como auditorías aparte${omitidos.length?`, ${omitidos.length} omitidos`:""}.</p>
@@ -2518,6 +2583,7 @@ async function procesarLoteXML(archivos){
   }
   /* Resumen en texto plano para el aviso del Historial (donde se deja al usuario). */
   const resumenTexto = `${guardados.length} de ${n} XML guardados como auditorías aparte` +
+    (guardados.some(g=>g.sobrantes) ? `; ${guardados.filter(g=>g.sobrantes).length} folio(s) con partidas recortadas por el tope de ${MAX_PARTIDAS}` : "") +
     (omitidos.length ? `; ${omitidos.length} omitidos (${omitidos.map(o=>o.motivo).join(", ")})` : "") +
     (porCantidad>0 ? `; ${porCantidad} ignorados por pasar de ${MAX_LOTE_ARCHIVOS}` : "") +
     (cotejoFalló ? `; ${AVISO_COTEJO_FALLIDO}` : "") + ".";
