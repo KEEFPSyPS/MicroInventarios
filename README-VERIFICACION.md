@@ -107,6 +107,38 @@ firebase deploy --only firestore:rules
 Comprueba que subieron: Firebase → Firestore → Reglas (debe verse el bloque
 de `auditorias` con `correoVerificado()`).
 
+### Freno de seguridad (`predeploy`)
+
+`firebase deploy` corre antes `scripts/freno-predeploy.mjs`, que **aborta** el
+despliegue si:
+
+1. no hay repositorio git utilizable;
+2. `HEAD` no está en `main` (rama principal), o `main` no apunta al mismo commit
+   que `origin/main`;
+3. `git status` tiene cambios sin commitear (los **ignorados no cuentan**:
+   `informes/`, `*.log`, `.firebase/`…);
+4. el proyecto de Firebase resuelto no es el de producción
+   (`microinventarios-a7998`).
+
+La razón: el deploy publica la copia del **disco**, no un commit. Con cambios
+sueltos, lo que llega a producción no está en el historial, no se puede
+revertir con `git revert` y puede dejar al cliente desalineado con las reglas.
+
+**Escape explícito (nunca por defecto).** Para una urgencia deliberada o para
+CI con el checkout ya verificado:
+
+```bash
+# PowerShell
+$env:FIREBASE_DEPLOY_SIN_FRENO=1; firebase deploy --only hosting
+# Git Bash / macOS / Linux
+FIREBASE_DEPLOY_SIN_FRENO=1 firebase deploy --only hosting
+```
+
+Deja rastro en la salida (`⚠️ freno de predeploy OMITIDO`) y hay que anotarlo en
+el registro del turno. Para comprobar el freno sin desplegar:
+`node scripts/freno-predeploy.mjs`.
+
+
 ## Límites que imponen las reglas
 
 | Límite | Valor | Motivo |

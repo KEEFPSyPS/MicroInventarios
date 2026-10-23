@@ -9,7 +9,7 @@
   },
   "hosting": {
     "public": ".",
-    "predeploy": ["node scripts/actualizar-version-sw.mjs"],
+    "predeploy": ["node scripts/freno-predeploy.mjs", "node scripts/actualizar-version-sw.mjs"],
     "ignore": [
       "**/node_modules/**",
       "informes/**",
