@@ -12,6 +12,7 @@
     "predeploy": ["node scripts/actualizar-version-sw.mjs"],
     "ignore": [
       "**/node_modules/**",
+      "informes/**",
       "tests/**",
       "scripts/**",
       ".github/**",
