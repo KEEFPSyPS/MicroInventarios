@@ -452,9 +452,11 @@ async function mostrarApp(u){
   }
   try{ await render(); }
   catch(err){ $app.innerHTML = `<div class="msg">${esc(err.message||err)}</div>`; }
-  /* Si quedó un borrador local de un cierre inesperado, se ofrece recuperarlo. */
-  recuperarBorrador();
-  if(msg) render();
+  /* Si quedó un borrador local de un cierre inesperado, se ofrece recuperarlo. Va
+     DESPUÉS del primer render (la pantalla ya está pintada) y exige sesión iniciada;
+     si recupera algo, repinta. */
+  if(await recuperarBorrador()) render();
+  else if(msg) render();
 }
 
 $form.addEventListener("submit", async e=>{
@@ -1068,24 +1070,93 @@ function avisoRemoto(){
 
 /* Al abrir la app tras un cierre inesperado, si quedó un borrador local con avance
    (y en pantalla no hay nada nuevo capturado), se ofrece recuperarlo. Así el cierre
-   de pestaña no pierde el conteo ni siquiera cuando la escritura remota no llegó. */
+   de pestaña no pierde el conteo ni siquiera cuando la escritura remota no llegó.
+   Requisitos que cumple (decisión del 2026-10-23):
+     1) solo con sesión iniciada y la pantalla ya pintada; al recuperar, REPINTA;
+     2) "Descartar" exige una segunda confirmación explícita, y "Retomar" es la
+        acción por defecto (un Enter despistado retoma, no borra);
+     3) si el folio ya no existe en el servidor NO se recrea en silencio: se
+        pregunta y se explica que cambiaría el responsable;
+     4) lo que se retoma se guarda de inmediato (deja de vivir solo en localStorage).
+   Devuelve true si recuperó algo. */
 function recuperarBorrador(){
+  return recuperarBorradorAsync().catch(()=>false);
+}
+
+/* Cuerpo async: la comprobación del folio (3) necesita leer el servidor. */
+async function recuperarBorradorAsync(){
   try{
-    if(hayAvance(A)) return;                 /* ya hay algo en pantalla: no se pisa */
+    /* (1) Con sesión pendiente la app aún no pinta nada: el diálogo saldría sobre
+       una pantalla en blanco. Se reintenta en el siguiente arranque. */
+    if(cloud && !usuario) return false;
+    if(hayAvance(A)) return false;           /* ya hay algo en pantalla: no se pisa */
     const crudo = localStorage.getItem(AUTOGUARDADO_COL);
-    if(!crudo) return;
-    const b = JSON.parse(crudo);
-    if(!hayAvance(b)){ localStorage.removeItem(AUTOGUARDADO_COL); return; }
+    if(!crudo) return false;
+    let b = null;
+    try{ b = JSON.parse(crudo); }
+    catch(err){ localStorage.removeItem(AUTOGUARDADO_COL); return false; } /* ilegible */
+    if(!hayAvance(b)){ localStorage.removeItem(AUTOGUARDADO_COL); return false; }
     const nombre = b.folio ? ` el folio ${b.folio}` : " una captura sin folio";
-    if(!confirm(`Se encontró${nombre} sin terminar (se estaba guardando solo).\n\nAceptar = retomarlo donde quedó.\nCancelar = empezar en blanco (el borrador se descarta).`)){
-      localStorage.removeItem(AUTOGUARDADO_COL);   /* el usuario decidió descartarlo */
-      return;
+    /* Texto honesto: el borrador puede existir porque el guardado FALLABA (permisos
+       o red), no porque se estuviera guardando solo. */
+    if(!confirm(`Se encontró${nombre} sin subir (no había conexión o faltaban permisos).\n\n` +
+                "Aceptar = retomarlo donde quedó.\n" +
+                "Cancelar = te pregunta si quieres eliminar el borrador (no lo borra sin confirmar).")){
+      /* (2) Descartar NO es instantáneo: el borrador local puede ser la única copia.
+         Confirmación aparte, con "Cancelar" (conservar) como opción segura. */
+      const descartar = confirm("Tu borrador local puede ser la única copia de este avance.\n\n" +
+                                "Aceptar = ELIMINAR el borrador.\n" +
+                                "Cancelar = conservarlo para el próximo arranque.");
+      if(descartar) localStorage.removeItem(AUTOGUARDADO_COL);
+      return false;
+    }
+    /* (3) ¿El folio sigue en el servidor? Se pregunta ANTES de tocar nada, para no
+       revivir en silencio un folio que alguien borró a propósito. */
+    const existia = await folioExisteEnServidor(b.id);
+    if(existia === false){
+      const seguir = confirm(`El folio${b.folio ? " " + b.folio : ""} ya no existe en el servidor: ` +
+                             "lo eliminaron desde otro dispositivo.\n\n" +
+                             "Si lo retomas se guardará como folio NUEVO y quedará a tu nombre " +
+                             `(${(usuario && usuario.email) || "tu cuenta"}), no al de quien lo capturó: ` +
+                             "cambia el responsable y se pierde el historial del folio anterior.\n\n" +
+                             "Aceptar = guardarlo como folio nuevo.\n" +
+                             "Cancelar = no hacer nada (el avance se conserva solo en este dispositivo).");
+      if(!seguir){ msg = "No se recuperó el borrador: el folio ya no existe en el servidor."; render(); return false; }
+      /* Es un folio nuevo: id y creado nuevos, y sin la firma del anterior (si no,
+         guardar() creería que lo eliminaron y se negaría a escribirlo). */
+      b = Object.assign({}, b, { id: uid(), creado: Date.now() });
+      delete b._fb;
     }
     A = normalizar(b);
     A.paso = Math.min(ULTIMO, Math.max(1, Math.trunc(num(A.paso)) || 1));
-    msg = `Se recuperó${nombre} tal como quedó.`;
-  }catch(err){ /* borrador ilegible: se ignora sin molestar */ }
+    const esNuevo = existia === false;
+    /* (1) Se repinta YA: el diálogo pudo salir cuando la pantalla aún estaba vacía. */
+    msg = esNuevo
+      ? `Se recuperó${nombre} como folio NUEVO (el original ya no existía).`
+      : `Se recuperó${nombre} tal como quedó.`;
+    /* (4) Se intenta subir de inmediato: el respaldo local ya no es la única copia.
+       guardar() no lanza; si falla, el aviso queda en el indicador de guardado. */
+    if(!encontrado) Promise.resolve().then(()=>guardar()).then(actualizarIndicador, ()=>{});
+    return true;
+  }catch(err){ return false; /* borrador ilegible: se ignora sin molestar */ }
 }
+
+/* ¿El folio existe en el servidor? Solo se consulta en modo nube con sesión; en
+   cualquier otro caso devuelve null ("no se sabe").
+   Se lee la colección completa (el mismo store.all() que usa el Historial) porque un
+   getDoc a un documento de OTRA cuenta daría permission-denied y parecería borrado. */
+async function folioExisteEnServidor(id){
+  if(!cloud || !usuario || !id) return null;
+  try{
+    const lista = await store.all();
+    return (lista||[]).some(x=>x && x.id === id);
+  }catch(err){
+    /* Sin lectura no se puede afirmar que el folio desapareció: null = no se sabe, y
+       el flujo es el de siempre (sin preguntar nada más). */
+    return null;
+  }
+}
+
 
 /* ===== Render ===== */
 function render(){
