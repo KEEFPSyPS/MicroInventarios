@@ -8,13 +8,16 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test verificar-pasos.cjs tests/busqueda.test.cjs tests/fusion.test.cjs tests/hosting-ignore.test.cjs tests/freno-predeploy.test.cjs tests/version-pie.test.cjs tests/pwa-update.test.cjs tests/tope-partidas.test.cjs tests/borrador-recuperacion.test.cjs",
+    "test": "node --test verificar-pasos.cjs tests/busqueda.test.cjs tests/fusion.test.cjs tests/esquema.test.cjs tests/hosting-ignore.test.cjs tests/freno-predeploy.test.cjs tests/version-pie.test.cjs tests/pwa-update.test.cjs tests/tope-partidas.test.cjs tests/borrador-recuperacion.test.cjs",
     "test:rules": "firebase emulators:exec --only firestore \"node --test tests/firestore.rules.test.cjs tests/simultaneo.test.cjs\"",
     "serve": "npx --yes serve .",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "build:sw": "node scripts/actualizar-version-sw.mjs",
+    "check:sw": "node scripts/actualizar-version-sw.mjs --check",
+    "check:sw:content": "node scripts/actualizar-version-sw.mjs --check-content",
+    "purga": "node scripts/purgar-folios.mjs",
     "iconos": "node generar-iconos.mjs"
   },
   "optionalDependencies": {

@@ -154,15 +154,21 @@ test("baja contra edición: gana la acción más reciente", async () => {
   assert.equal(restaurada.recib, "9");
 });
 
-test("estado viejo contra nuevo: el paso nunca retrocede", async () => {
+test("el paso queda en el del cliente que guarda (no se fuerza el máximo)", async () => {
   const { fusionar } = await cargar();
-  /* El cliente local tiene una pantalla VIEJA (paso 2) y el remoto va en paso 5. */
+  /* El cliente local tiene una pantalla en el paso 2 y el remoto va en el 5: el
+     paso que se guarda es el 2, porque retroceder es una decisión del usuario
+     (botón Anterior / barra de pasos). Antes se tomaba el máximo, y eso era
+     justo lo que hacía que "volver del Paso 5" no funcionara. */
   const out = fusionar(
     doc({ paso: 5, actualizadoEn: 1700000900000 }),
     doc({ paso: 2, actualizadoEn: 1700000100000 }),
     sello("ana@ejemplo.mx", 1700000900000)
   );
-  assert.equal(out.paso, 5, "el paso se queda en el máximo de ambos");
+  assert.equal(out.paso, 2, "el paso guardado es el que eligió el usuario");
+  /* Un valor inválido (0) NO se escribe: se conserva el del remoto. */
+  const raro = fusionar(doc({ paso: 4 }), doc({ paso: 0 }), sello("ana@ejemplo.mx", 5));
+  assert.equal(raro.paso, 4, "un paso inválido local cae al del remoto");
 });
 
 test("el guardado NUNCA copia actualizadoEn ni rev del documento leído", async () => {

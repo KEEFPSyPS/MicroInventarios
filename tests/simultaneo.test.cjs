@@ -335,17 +335,27 @@ test("baja contra edición: gana la acción más reciente", async () => {
 });
 
 /* ============ 5) ESTADO VIEJO contra NUEVO ============ */
-test("estado viejo contra nuevo: el paso no retrocede y el folio no se pisa", async () => {
+test("el paso lo decide quien guarda (retroceso libre) y el folio no se pisa", async () => {
   const id = "sim-viejo";
   /* El documento en Firestore ya va en el PASO 5 con el folio capturado. */
-  await sembrar(base(id, "u-ana", ANA, { paso: 5, folio: "F-REAL", proveedor: "Real SA", rev: 6 }));
+  /* El folio sembrado YA estaba finalizado (paso 5) y la regla de negocio es que
+     esa marca se fije al llegar al Paso 5 (app.js/normalizar). Aquí se siembra
+     con su marca, como quedaría en producción. */
+  await sembrar(base(id, "u-ana", ANA, { paso: 5, folio: "F-REAL", proveedor: "Real SA", rev: 6, finalizadoEn: hace(2) }));
+  /* La primera escritura de la escena (paso 2) tiene que CONSERVAR finalizadoEn:
+     por eso el documento local también lo trae, como el cliente que lo abrió. */
+  const marcaFin = Date.now() - 2 * 3600000;
 
   /* Ana abre una pestaña con un estado ANTIGUO en memoria (paso 2, sin proveedor
-     ni folio) y guarda: la fusión debe conservar lo que ya había. */
+     ni folio) y guarda. Desde la auditoría del 2026-10 el PASO ya NO se fuerza al
+     máximo: volver a un paso anterior es una decisión legítima del usuario (botón
+     Anterior / barra de pasos) y debe quedar guardada. Lo que SÍ se conserva es el
+     CONTENIDO: un campo capturado no se pisa con un vacío. */
   const viejo = base(id, "u-ana", ANA, {
     paso: 2,
     folio: "",
     proveedor: "",
+    finalizadoEn: marcaFin,
     actualizado: hace(5),
     actualizadoEn: hace(5),
     partidas: [{ pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "8", realPV: "4", realBR: "4", real: "8" }]
@@ -354,11 +364,35 @@ test("estado viejo contra nuevo: el paso no retrocede y el folio no se pisa", as
   await guardar(db, viejo, { por: ANA, en: hace(5) });
 
   const final = await leer(db, id);
-  assert.equal(final.paso, 5, "el paso se queda en el máximo (5), no retrocede al del estado viejo (2)");
+  assert.equal(final.paso, 2, "el paso guardado es el que eligió el usuario (2), no el máximo (5)");
   assert.equal(final.folio, "F-REAL", "un campo capturado NO se pisa con un vacío del estado viejo");
   assert.equal(final.proveedor, "Real SA", "el proveedor capturado se conserva");
   assert.equal(partida(final, "p1").recib, "8", "la partida del estado viejo sigue siendo válida");
+  /* La marca de finalización NO se pierde al retroceder: es la referencia de la
+     purga semanal (depuracion.js). */
+  assert.ok(final.finalizadoEn > 0, "el folio conserva su marca de finalización tras retroceder");
 });
+
+/* ============ 5b) RETROCESO LIBRE DESDE EL PASO 5 ============ */
+test("retroceso desde el Paso 5 a CUALQUIER paso anterior queda guardado", async () => {
+  const id = "sim-retroceso";
+  await sembrar(base(id, "u-ana", ANA, { paso: 5, folio: "F-5", rev: 8 }));
+  const db = cliente("u-ana", ANA);
+
+  for (const destino of [1, 2, 3, 4]) {
+    /* Lo que hace app.js al pulsar "Anterior" o la barra de pasos: cambia A.paso
+       y guarda. La regla `paso is int && paso >= 1 && paso <= 6` lo acepta. */
+    const local = base(id, "u-ana", ANA, {
+      paso: destino,
+      actualizado: hace(1),
+      actualizadoEn: hace(1)
+    });
+    await guardar(db, local, { por: ANA, en: dentro(1) });
+    const tras = await leer(db, id);
+    assert.equal(tras.paso, destino, "el paso " + destino + " se guarda tal cual (no se revierte al 5)");
+  }
+});
+
 
 /* ============ 7) FLUJO DE PANTALLA (BUG 2: PV/BR que "no se deja borrar") =====
    Dos personas en el Paso 4 del MISMO folio, cada una en su dispositivo (relojes
@@ -425,8 +459,15 @@ var window = globalThis;
 
 /* Un dispositivo: la app real con su reloj (desfase en minutos) y su nube. */
 function dispositivo(usuario, desfase) {
-  let code = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8").replace(/^import[^;]+;$/gm, "");
+  let code = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8").replace(/^import [^;]+;$/gms, "");
   const fusionJS = fs.readFileSync(path.join(__dirname, "..", "fusion.js"), "utf8").replace(/^export /gm, "");
+  /* Módulos puros que app.js importa (esquema, purga, reporte e historial): sin
+     `export` para que sus funciones queden en el contexto vm del dispositivo. */
+  const puros = ["esquema.js", "depuracion.js", "reporte.js", "historial.js"]
+    .map((f) => fs.readFileSync(path.join(__dirname, "..", f), "utf8")
+      .replace(/^export /gm, "")
+      .replace(/^export\{[^}]*\};?$/gm, ""))
+    .join("\n");
   const proto = { value: "", textContent: "", hidden: false, disabled: false, files: [], isConnected: true,
     classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
     insertAdjacentHTML() {}, addEventListener() {}, getAttribute: () => "", setAttribute() {} };
@@ -448,7 +489,7 @@ function dispositivo(usuario, desfase) {
   sb.globalThis = sb;
   vm.createContext(sb);
   vm.runInContext(dom, sb);
-  vm.runInContext(fusionJS + "\n" + stubs + code, sb, { filename: "app.js" });
+  vm.runInContext(puros + "\n" + fusionJS + "\n" + stubs + code, sb, { filename: "app.js" });
   const ctx = (expr) => vm.runInContext(expr, sb);
 
   const p = {

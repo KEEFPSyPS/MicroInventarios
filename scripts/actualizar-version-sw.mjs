@@ -45,6 +45,10 @@ const ARCHIVOS = [
   "app.js",
   "busqueda.js",
   "fusion.js",
+  "esquema.js",
+  "depuracion.js",
+  "reporte.js",
+  "historial.js",
   "manifest.webmanifest",
   "firebase-config.js"
 ];

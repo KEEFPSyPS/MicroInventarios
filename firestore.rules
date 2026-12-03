@@ -26,14 +26,9 @@ service cloud.firestore {
 
     /* ---------- Funciones auxiliares ---------- */
 
-    /* ¿Hay sesión? */
-    function autenticado() {
-      return request.auth != null;
-    }
-
-    /* Correo verificado. Se exige para LEER y ESCRIBIR datos de negocio.
-       Las cuentas creadas a mano en la consola nacen sin verificar, así que
-       hay que habilitarles la verificación (ver README de despliegue). */
+    /* Correo verificado. Se exige para LEER y ESCRIBIR datos de negocio. Las
+       cuentas creadas a mano en la consola nacen sin verificar, así que hay que
+       habilitarles la verificación (ver README de despliegue). */
     function correoVerificado() {
       return request.auth != null
           && request.auth.token.email_verified == true;
@@ -120,6 +115,28 @@ service cloud.firestore {
        Se deja escrita como referencia del contrato que el cliente debe cumplir:
          { pid?, codigo(1..60), desc(<=300), fact/recib/real/realPV/realBR (<=12) } */
 
+    /* Una FECHA REAL, no solo el formato. `2026-99-99` o `2026-02-31` pasaban la
+       comprobación anterior (`^\d{4}-\d{2}-\d{2}$`). Aquí se validan además:
+         · año entre 2000 y 2100 (una fecha en 1998 o en 2999 es un tecleo),
+         · mes 01..12 y día 01..31,
+         · los meses de 30 días no aceptan el 31,
+         · febrero admite 29 solo en año bisiesto.
+       No se puede "restar el primer día del mes siguiente" (las reglas no tienen
+       operaciones de fecha), así que la tabla de días es explícita. */
+    function esBisiesto(y) {
+      return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    }
+    function fechaReal(f) {
+      let y = int(f[0] + f[1] + f[2] + f[3]);
+      let m = int(f[5] + f[6]);
+      let d = int(f[8] + f[9]);
+      return y >= 2000 && y <= 2100
+          && m >= 1 && m <= 12
+          && d >= 1 && d <= 31
+          && (m in [1,3,5,7,8,10,12] || d <= 30)
+          && (m != 2 || d <= 28 || (d == 29 && esBisiesto(y)));
+    }
+
     /* Límites de tamaño y coherencia de identidad.
        Se usa `let` (soportado en rules_version '2', máx. 10 bindings) para no
        repetir request.resource.data en cada línea. */
@@ -131,8 +148,19 @@ service cloud.firestore {
           && revValida()
           && actualizadoPorValido()
           && actualizadoEnValido()
+          /* `finalizadoEn` (cierre del ciclo, Paso 5) es OPCIONAL y debe ser
+             entero y del pasado-presente: lo usan la purga de folios vencidos
+             (7 días) y el visor. Nunca puede ser una fecha futura real.
+             El margen es de 15 MINUTOS (900 000 ms) a propósito: lo sella el
+             reloj del dispositivo del usuario, y un equipo con la hora un poco
+             adelantada (móviles sin sincronizar, cambio de horario) no debe
+             fallar con permission-denied justo al llegar al Paso 5. Con 1
+             minuto, cualquier desfase habitual tumbaba el cierre del folio. */
+          && (!('finalizadoEn' in d) || (d.finalizadoEn is int && d.finalizadoEn > 0 && d.finalizadoEn <= request.time.toMillis() + 900000))
           && d.paso is int && d.paso >= 1 && d.paso <= 6
-          && d.fecha is string && d.fecha.matches('^\\d{4}-\\d{2}-\\d{2}$')
+          && d.fecha is string
+          && d.fecha.matches('^\\d{4}-\\d{2}-\\d{2}$')
+          && fechaReal(d.fecha)
           && d.folio is string && d.folio.size() <= 60
           && d.proveedor is string && d.proveedor.size() <= 120
           && d.verificador is string && d.verificador.size() <= 120
@@ -141,6 +169,7 @@ service cloud.firestore {
           && d.uid is string && d.uid.size() <= 128
           && d.email is string && d.email.size() <= 120;
     }
+
 
     /* Al CREAR, la identidad debe ser la del autor (no se puede crear a nombre
        de otro). */
@@ -175,6 +204,21 @@ service cloud.firestore {
           && (esPropietario() || 'actualizadoPor' in request.resource.data);
     }
 
+    /* ---------- Debe existir en TODAS las versiones (create y update) ---------- */
+
+    /* El `id` del documento debe coincidir con el del payload. Se comprueba en
+       create (con el id de la ruta) y en update (con el del documento leído):
+       un update no puede dejar el documento apuntando a otro id (antes solo se
+       miraba al crear). La versión de create vive DENTRO del `match`, porque
+       `auditoriaId` es un comodín de ruta y no existe fuera de él. */
+    function idPayloadValido() {
+      let d = request.resource.data;
+      return d.id is string && d.id.size() <= 60;
+    }
+    function idCoherente(idRuta) {
+      return idPayloadValido() && request.resource.data.id == idRuta;
+    }
+
     /* ================= Colección: auditorias ================= */
 
     match /auditorias/{auditoriaId} {
@@ -186,7 +230,7 @@ service cloud.firestore {
          obligatorios son implícitos: si falta cualquiera, contenidoValido()
          falla al leerlo). */
       allow create: if activo()
-                    && request.resource.data.id == auditoriaId
+                    && idCoherente(auditoriaId)
                     && autorValido()
                     && contenidoValido();
 
@@ -195,14 +239,103 @@ service cloud.firestore {
          creado son inmutables) y declarando quién hace el cambio en los updates
          ajenos (actualizadoPor == correo del token). Si el dueño envía
          actualizadoPor, también debe ser su propio correo: nadie firma a nombre
-         de otro. */
+         de otro. Además el cambio debe ser AUDITABLE y, si el folio ya venció,
+         solo puede BORRARLO la purga automática (ver abajo). */
       allow update: if activo()
                     && identidadIntacta()
+                    && idCoherente(resource.data.id)
                     && autorDelCambioValido()
+                    && cambioAuditable()
                     && contenidoValido();
 
-      /* BORRADO: solo el dueño. La gerencia puede borrar cualquier registro. */
-      allow delete: if activo() && (esPropietario() || esDeLaLista());
+      /* BORRADO: tres caminos, todos con correo verificado.
+         1) El DUEÑO del folio (comportamiento de siempre).
+         2) La GERENCIA (esDeLaLista), para registros ajenos.
+         3) LA PURGA AUTOMÁTICA de folios vencidos (Fase 4): un folio
+            FINALIZADO (paso >= 5) al que ya le pasaron 7 días desde su
+            finalización — o desde `creado` en los folios atrasados — lo puede
+            borrar CUALQUIER usuario activo. Es una condición ACOTADA (no abre
+            el borrado arbitrario: solo aplica a folios vencidos) y replica el
+            criterio de depuracion.js. `finalizadoEn` lo sella la app con la hora
+            del reloj del cliente al llegar al Paso 5 (las reglas no tienen
+            "servidor": request.time en un update normal se puede fijar por el
+            cliente, así que se usa el campo y se acota a fechas no futuras). */
+      allow delete: if activo() && (esPropietario() || esDeLaLista() || folioVencido());
+
+      /* ---------- Trazabilidad y protección de datos (R2) ---------- */
+
+      /* Instante de finalización del folio y "vencido" a los 7 días. Mismo
+         criterio que depuracion.js:estaFinalizado()/instanteFinalizacion(). */
+      function finDeCiclo(d) {
+        return ('finalizadoEn' in d && d.finalizadoEn is int && d.finalizadoEn > 0)
+               ? d.finalizadoEn : d.creado;
+      }
+      function finalizado(d) {
+        return d.paso is int && d.paso >= 5;
+      }
+      function folioVencido() {
+        return finalizado(resource.data)
+            && request.time.toMillis() - finDeCiclo(resource.data) >= 604800000;
+      }
+
+      /* ¿El update deja el folio sin identificar? Antes bastaba con mandar
+         `folio: ""` y `proveedor: ""` para que el registro perdiera su identidad
+         (el historial no lo encontraba y su evidencia quedaba sin contexto).
+         Ahora un cambio así debe ser DELIBERADO: quien guarda sube `rev` (el
+         contador que incrementa app.js al fusionar) y se firma con su correo.
+         Es el mismo criterio que fusion.js:requiereConfirmacionDeVaciado(). */
+      function vaciadoDestructivo(d) {
+        return d.folio == '' && d.proveedor == '';
+      }
+      function eraIdentificable() {
+        return resource.data.folio != '' || resource.data.proveedor != '';
+      }
+      function revAvanza() {
+        let nuevo = request.resource.data.rev;
+        return 'rev' in request.resource.data && nuevo is int
+            && nuevo >= (resource.data.rev is int ? resource.data.rev : 0) + 1;
+      }
+      /* `rev` nunca puede RETROCEDER ni cambiar de tipo: es el contador que
+         detecta carreras. Antes se validaba el tipo dos veces (en
+         contenidoValido y aquí); ahora vive en un solo sitio. */
+      function revValido() {
+        return !('rev' in resource.data)
+            || (resource.data.rev is int && request.resource.data.rev is int
+                && request.resource.data.rev >= resource.data.rev);
+      }
+      function cambioAuditable() {
+        return (vaciadoDestructivo(request.resource.data) && eraIdentificable())
+               ? (revAvanza() && request.resource.data.actualizadoPor is string
+                  && request.resource.data.actualizadoPor != '')
+               : revValido();
+      }
+
+
+      /* ---------- Historial de cambios (R2) ----------
+         `auditorias/{id}/historial/{cambioId}` guarda QUIÉN cambió qué: es la
+         evidencia que faltaba cuando un campo se vaciaba (hallazgo B) o un folio
+         se borraba (hallazgo B').
+           · crear: cualquier usuario activo, firmando con SU correo y con una
+             marca de tiempo del SERVIDOR (no falsificable);
+           · leer:   cualquier usuario activo (es el mismo personal);
+           · modificar y borrar: NADIE. Un historial que se puede editar no es un
+             historial. Las reglas del documento padre NO se heredan aquí, así que
+             este `match` es la única puerta.
+         `detalle` es el resumen legible (campos cambiados, valores previos) y se
+         escribe solo desde app.js; se acota el tamaño para no usarlo de almacén. */
+      match /historial/{cambioId} {
+        allow read: if activo();
+        allow create: if activo()
+                      && request.resource.data.por == request.auth.token.email
+                      && request.resource.data.por is string
+                      && request.resource.data.por.size() <= 120
+                      && request.resource.data.en == request.time
+                      && request.resource.data.antes is map
+                      && request.resource.data.despues is map
+                      && request.resource.data.detalle is string
+                      && request.resource.data.detalle.size() <= 1500;
+        allow update, delete: if false;
+      }
     }
 
     /* ================= Bloqueo explícito del resto ================= */

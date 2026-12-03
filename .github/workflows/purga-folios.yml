@@ -1,0 +1,79 @@
+name: Purga de folios vencidos
+
+# =============================================================================
+# Elimina los folios FINALIZADOS (paso 5) con más de 7 días de antigüedad.
+#
+# · Coste $0: no usa Cloud Functions (que exigen el plan Blaze). Es un workflow
+#   programado de GitHub Actions con Firebase Admin SDK.
+# · Se ejecuta todos los días a las 07:00 UTC (01:00 en México, DST aparte) y
+#   también a mano desde la pestaña Actions ("Run workflow").
+# · La app TAMBIÉN purga por su cuenta al abrirse (una vez al día por
+#   dispositivo), así que la limpieza ocurre aunque este workflow no esté
+#   configurado. Este es el mecanismo más robusto: no depende de que nadie abra
+#   la aplicación.
+# · El criterio es EXACTAMENTE el mismo (depuracion.js:esElegibleParaPurga).
+#
+# CONFIGURACIÓN (una sola vez, en GitHub):
+#   Settings → Secrets and variables → Actions → New repository secret
+#     Nombre : FIREBASE_SERVICE_ACCOUNT
+#     Valor  : el JSON completo de una cuenta de servicio del proyecto
+#              microinventarios-a7998 con el rol "Cloud Datastore User" y
+#              "Firebase Admin SDK Administrator Service Agent".
+#              (Google Cloud Console → IAM y administración → Cuentas de
+#               servicio → Crear → Claves → JSON.)
+#   Sin ese secreto el workflow falla con un mensaje claro y NO borra nada.
+# =============================================================================
+on:
+  schedule:
+    # 07:00 UTC todos los días.
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      seco:
+        description: "Modo seco (solo informa, no borra)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: purga-folios
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  purgar:
+    name: Eliminar folios con más de 7 días
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Comprobar que existe el secreto de la cuenta de servicio
+        env:
+          CUENTA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$CUENTA" ]; then
+            echo "::error::Falta el secreto FIREBASE_SERVICE_ACCOUNT. Ver la cabecera de este workflow."
+            exit 1
+          fi
+
+      - name: Instalar firebase-admin (solo para este script)
+        run: npm install --no-save --no-fund --no-audit firebase-admin@12
+
+      - name: Ejecutar la purga
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_PROYECTO: microinventarios-a7998
+        run: |
+          if [ "${{ github.event.inputs.seco }}" = "true" ]; then
+            node scripts/purgar-folios.mjs --seco
+          else
+            node scripts/purgar-folios.mjs
+          fi

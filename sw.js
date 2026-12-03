@@ -19,7 +19,7 @@
  * index.html/styles.css/app.js produce una versión nueva automáticamente.
  * ======================================================================== */
 
-const VERSION = "h06d5e01c0266-ac4d49f";
+const VERSION = "hbb943307828b-e608cfb";
 const CACHE = "microinventarios-" + VERSION;
 
 /* App shell: rutas relativas para funcionar también en subcarpetas. */
@@ -30,6 +30,10 @@ const SHELL = [
   "./app.js",
   "./busqueda.js",
   "./fusion.js",
+  "./esquema.js",
+  "./depuracion.js",
+  "./reporte.js",
+  "./historial.js",
   "./firebase-config.js",
   "./manifest.webmanifest",
   "./icons/icon.svg",

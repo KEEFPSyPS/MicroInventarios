@@ -29,15 +29,25 @@ let APP = fs.readFileSync(path.join(RAIZ, "app.js"), "utf8");
 [...APP.matchAll(/^import[^;]+;$/gm)].forEach((m) => {
   APP = APP.replace(m[0], "");
 });
+/* Módulos puros que app.js importa: se inyectan sin `export` para que sus
+   funciones queden en el mismo contexto vm (igual que fusion.js y busqueda.js).
+   Sin ellos, app.js falla con "TOPES is not defined". */
+const sinExports = (archivo) =>
+  fs.readFileSync(archivo, "utf8").replace(/^export /gm, "").replace(/^export\{[^}]*\};?$/gm, "");
+const ESQUEMA = sinExports("esquema.js");
+const DEPURACION = sinExports("depuracion.js");
+const REPORTE = sinExports("reporte.js");
+const HISTORIAL = sinExports("historial.js");
 const FUSION = fs.readFileSync(path.join(RAIZ, "fusion.js"), "utf8").replace(/^export /gm, "");
 const BUSQUEDA = fs
   .readFileSync(path.join(RAIZ, "busqueda.js"), "utf8")
   .replace(/^export\s+/gm, "")
   .replace(/^export\s*\{[^}]*\};?\s*$/gm, "");
 
-/* MAX_PARTIDAS real de la app. */
-const TOPE = Number((APP.match(/const MAX_PARTIDAS = (\d+);/) || [])[1]);
-assert.ok(TOPE > 0, "no se pudo leer MAX_PARTIDAS de app.js");
+/* MAX_PARTIDAS real de la app. Vive en esquema.js (app.js ya no lo declara: lo
+   importa), así que se lee de ahí. */
+const TOPE = Number((ESQUEMA.match(/const MAX_PARTIDAS = (\d+);/) || [])[1]);
+assert.ok(TOPE > 0, "no se pudo leer MAX_PARTIDAS de esquema.js");
 
 
 /* Stubs de Firebase. `__error` hace que la transacción falle con ese error, que es
@@ -197,7 +207,7 @@ function montar() {
     ].join("\n"),
     sandbox
   );
-  vm.runInContext(FUSION + "\n" + BUSQUEDA + "\n" + STUBS, sandbox);
+  vm.runInContext(ESQUEMA + "\n" + DEPURACION + "\n" + REPORTE + "\n" + HISTORIAL + "\n" + FUSION + "\n" + BUSQUEDA + "\n" + STUBS, sandbox);
   vm.runInContext(APP, sandbox, { filename: "app.js" });
 
   vm.runInContext(

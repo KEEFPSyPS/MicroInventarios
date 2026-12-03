@@ -404,7 +404,9 @@ no un merge campo a campo simultáneo, y está cubierta por
 
 ### Rol del service worker (`sw.js`)
 
-- **App shell precacheado**: HTML, manifest e iconos.
+- **App shell precacheado**: HTML, manifest e iconos **y todos los módulos ES** de la
+  app (`app.js`, `busqueda.js`, `fusion.js`, `esquema.js`, `depuracion.js`, `reporte.js`,
+  `historial.js`).
 - **HTML → network-first** (las actualizaciones llegan rápido), con respaldo a caché y
   un aviso "Sin conexión" si no hay red.
 - **Estáticos y CDN (cdnjs, Google Fonts, gstatic) → stale-while-revalidate**.
@@ -416,11 +418,15 @@ no un merge campo a campo simultáneo, y está cubierta por
 ### Firestore
 
 - Colección única `auditorias`; cada documento es una auditoría completa (cabecera +
-  `partidas`).
-- Escritura con `setDoc` (reemplaza el documento entero): el cliente **normaliza** el
-  objeto al esquema antes de guardar para que las reglas lo acepten.
-- Reglas: leer = cualquier usuario verificado; crear/editar = solo el dueño; borrar =
-  dueño o gerencia. Ver `firestore.rules` (con referencias a ISO 27001, OWASP ASVS, NIST).
+  `partidas`), más la subcolección de solo lectura/creación
+  `auditorias/{id}/historial` con el rastro de cambios.
+- Escritura con `runTransaction` + fusión por partida (`fusion.js`): dos usuarios nunca
+  se pisan. El cliente **normaliza** el objeto al esquema (`esquema.js`) antes de
+  guardar para que las reglas lo acepten.
+- Reglas: leer = cualquier usuario verificado; crear = el propio autor; editar =
+  cualquier usuario activo sin tocar la identidad y firmando el cambio; borrar = dueño,
+  gerencia o **purga de un folio vencido (> 7 días tras el Paso 5)**. Ver
+  `firestore.rules` (con referencias a ISO 27001, OWASP ASVS, NIST).
 
 ## Integridad de los CDN (SRI)
 

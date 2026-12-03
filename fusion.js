@@ -26,8 +26,17 @@
  *    app.js). Un campo marcado GANA siempre, incluso en blanco; un campo que este
  *    cliente no tocó se queda con lo capturado del otro lado. `_m` es estado de
  *    fusión: app.js NUNCA lo escribe en Firestore (igual que `_t` y `_fb`).
- *  · EL PASO NO RETROCEDE: `paso` es el máximo de ambos. Si uno está en el Paso 4
- *    y otro en el Paso 2, el folio queda en 4.
+ *  · EL PASO LO DECIDE QUIEN GUARDA, NO EL MÁXIMO: `paso` es SIEMPRE el del
+ *    cliente local (el que tiene la pantalla delante). Antes se tomaba
+ *    max(remoto, local) para que una pestaña vieja no retrocediera el folio; el
+ *    efecto era que, desde el Paso 5, el botón "Anterior" y la barra de pasos
+ *    parecían no hacer nada (el guardado devolvía el 5). Como ahora la app guarda
+ *    el paso elegido de forma EXPLÍCITA al navegar, el máximo ya no protege nada:
+ *    impide el retroceso legítimo. Un valor inválido (0, vacío, texto) cae al del
+ *    remoto para no romper el esquema de las reglas.
+ *  · CIERRE DEL CICLO: `finalizadoEn` se fija la PRIMERA vez que el folio llega
+ *    al Paso 5 y NO se borra al retroceder (es la marca que usa la purga de
+ *    folios a la semana; ver depuracion.js).
  *  · ALTAS Y BAJAS SIMULTÁNEAS:
  *      - Alta en cualquiera de los dos → se conserva (nadie pierde una partida
  *        recién agregada).
@@ -44,8 +53,12 @@
  * tests/fusion.test.cjs.
  * ======================================================================== */
 
-/* Campos de una partida en el orden canónico en que se comparan/escriben. */
-export const CAMPOS_PARTIDA = ["codigo", "desc", "fact", "recib", "realPV", "realBR"];
+/* Campos de una partida en el orden canónico en que se comparan/escriben.
+   `motivo` (Paso 3: motivo de la incidencia) y `comentario` (Paso 4) son texto
+   libre por partida; ver esquema.js (TEXTOS_PARTIDA) para sus topes. Se listan
+   aquí porque los tres módulos (app.js, esquema.js y fusion.js) deben hablar del
+   MISMO contrato. */
+export const CAMPOS_PARTIDA = ["codigo", "desc", "fact", "recib", "realPV", "realBR", "motivo", "comentario"];
 
 /* Campos de la CABECERA del folio (datos de la factura) que también se fusionan
    campo a campo, porque dos usuarios pueden estar en pasos distintos del mismo
@@ -66,11 +79,18 @@ export const CAMPOS_CABECERA = [
    no se puede dejar entrar contenido ajeno a la fusión. */
 export const CAMPOS_MARCA = {
   cabecera: CAMPOS_CABECERA,
-  partida: ["codigo", "desc", "fact", "recib", "realPV", "realBR"]
+  partida: ["codigo", "desc", "fact", "recib", "realPV", "realBR", "motivo", "comentario"]
 };
+
 
 /* Marcas de fusión: nunca se persisten (app.js las borra antes de escribir). */
 const CLAVES_ESTADO = ["_t", "_m", "_fb"];
+
+/* Paso que cierra el ciclo de conteos (el último de la captura). Es el valor de
+   ULTIMO_PASO en esquema.js: aquí se usa un nombre local para que fusion.js siga
+   siendo autónomo (no importa nada). */
+const PASO_ULTIMO = 5;
+
 
 /* Lista normalizada de campos marcados de una partida, o null si no hay marcas.
    Acepta dos formas, y las mira AMBAS:
@@ -102,6 +122,43 @@ function cabeceraMarcada(doc){
 function vacio(v) {
   return v == null || (typeof v === "string" && v.trim() === "");
 }
+
+/* Paso válido para el esquema de las reglas (entero 1..PASO_ULTIMO). */
+function pasoValido(v) {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= PASO_ULTIMO;
+}
+
+/* --- Protección contra VACIADO DESTRUCTIVO (hallazgo B de la auditoría).
+   El diseño quiere permitir vaciar un campo A PROPÓSITO (marcas `_m`), pero con
+   `folio: ""` y `proveedor: ""` en el MISMO cambio el folio deja de ser
+   identificable: ni aparece en el historial por su número ni se puede buscar por
+   proveedor. Eso pasa de verdad cuando una pestaña vieja escribe su pantalla en
+   blanco encima del trabajo de otro.
+   Regla: en un UPDATE no se pueden dejar VACÍOS a la vez `folio` y `proveedor`.
+   firestore.rules aplica la misma condición (cambioAuditable()), así que el
+   cliente nunca envía algo que el servidor vaya a rechazar. */
+export const CAMPOS_ESENCIALES = ["folio", "proveedor"];
+
+export function vaciadoDestructivo(doc) {
+  if (!doc) return false;
+  return CAMPOS_ESENCIALES.every((c) => vacio(doc[c]));
+}
+
+/* ¿El guardado conserva la firma del registro? Un cambio que deja `folio` y
+   `proveedor` vacíos a la vez sobre un documento que SÍ los tenía se rechaza en
+   el cliente (con un mensaje claro) antes de golpear la red, en lugar de llegar
+   como un `permission-denied` que parecía un problema de cuentas. El override
+   explícito (`por` no vacío + `rev` incrementado) permite vaciar en casos
+   legítimos (un folio capturado por error), igual que la regla del servidor. */
+export function requiereConfirmacionDeVaciado(remoto, final) {
+  if (!remoto) return false;                       /* documento NUEVO: no hay nada que perder */
+  if (!vaciadoDestructivo(final)) return false;
+  const antesIdentificable = CAMPOS_ESENCIALES.some((c) => !vacio(remoto[c]));
+  if (!antesIdentificable) return false;           /* ya estaba vacío: no hay cambio destructivo */
+  return true;
+}
+
 
 /* Suma PV + BR para recalcular `real` de una partida (mismo criterio que
    sumarReal() en app.js: si NINGUNA división tiene captura, `real` queda ""). */
@@ -206,7 +263,10 @@ export function asignarPids(partidas) {
      capturado del lado más viejo NUNCA se pierde si el más nuevo lo trae vacío.
    · EXCEPCIÓN: un campo que este cliente MARCA como modificado (`_m`) gana tal
      cual, aunque venga vacío: es un vaciado DELIBERADO, no una pantalla vieja.
-   · `real` se recalcula de PV+BR (nunca se queda desincronizado). */
+   · `real` se recalcula de PV+BR (nunca se queda desincronizado).
+   · `motivo` y `comentario` siguen la misma regla: se fusionan campo a campo y
+     solo un vaciado marcado (`_m`) los borra. Un documento viejo sin ellos los
+     recibe como "" (las reglas los aceptan vacíos). */
 function fusionarPartida(remota, local, localEsMasNueva, localDoc) {
   const nueva = localEsMasNueva ? local : remota;
   const vieja = localEsMasNueva ? remota : local;
@@ -299,7 +359,18 @@ export function fusionar(remoto, local, sello) {
   out.id = r.id || l.id;
   out.uid = r.uid || l.uid;
   out.creado = marcaTiempo(r.creado) || l.creado;
-  out.paso = Math.max(Number(r.paso) || 0, Number(l.paso) || 0, 1);
+  /* --- Paso: lo decide QUIEN GUARDA (ver la nota de cabecera). Se acepta el
+     valor local si es un entero de 1..PASO_FINAL; si no, se conserva el remoto.
+     El retroceso es una decisión del usuario (botón Anterior / barra de pasos) y
+     se guarda explícitamente, así que ya no se toma el máximo: hacerlo impedía
+     volver del Paso 5 a los anteriores. --- */
+  out.paso = pasoValido(l.paso) ? Math.trunc(Number(l.paso)) : pasoValido(r.paso) ? Math.trunc(Number(r.paso)) : 1;
+  /* --- Cierre del ciclo: la marca `finalizadoEn` se pone la PRIMERA vez que el
+     folio llega al Paso 5 y NO se pierde al retroceder (es la referencia de la
+     purga semanal; ver depuracion.js). --- */
+  const fin = marcaTiempo(r.finalizadoEn) || marcaTiempo(l.finalizadoEn);
+  if (fin > 0) out.finalizadoEn = fin;
+  else if (out.paso >= PASO_ULTIMO) out.finalizadoEn = marcaTiempo(s.en) || marcaTiempo(l.actualizado) || 0;
 
   /* --- Sellos y revisión: SIEMPRE del cliente que guarda. --- */
   out.rev = Math.max(Number(r.rev) || 0, Number(l.rev) || 0) + 1;
@@ -329,11 +400,15 @@ export function marcarBorrada(borradas, pid, cuando) {
 }
 
 /* Firma ligera del documento para detectar cambios (usada para decidir si hay
-   algo que guardar). No pretende ser un hash criptográfico. */
+   algo que guardar). No pretende ser un hash criptográfico. Incluye `motivo` y
+   `comentario` de cada partida: si se dejaran fuera, escribir un motivo no
+   cambiaría la huella y el autoguardado no lo subiría (se perdería al cerrar). */
 export function firma(doc) {
   const d = doc || {};
   const ps = asignarPids(d.partidas)
-    .map((p) => [p.pid, p.codigo, p.desc, p.fact, p.recib, p.realPV, p.realBR].join("\u0001"))
+    .map((p) =>
+      [p.pid, p.codigo, p.desc, p.fact, p.recib, p.realPV, p.realBR, p.motivo, p.comentario].join("\u0001")
+    )
     .join("\u0002");
   return [
     d.id, d.folio, d.fecha, d.proveedor, d.email, d.verificador, d.paso,
@@ -341,3 +416,4 @@ export function firma(doc) {
     ps
   ].join("\u0000");
 }
+

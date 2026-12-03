@@ -178,6 +178,90 @@ un despliegue cancelado), basta con revertirlo a la versión del commit:
 
 
 
+## Trazabilidad, reglas nuevas y purga de folios
+
+### Historial de cambios (`auditorias/{id}/historial/{cambioId}`)
+
+- Se escribe **en la misma transacción** que el folio (`store.save()`), con
+  `{ por, en, detalle, antes, despues }`. `en` es `request.time` (hora del
+  servidor) y `por` debe ser el correo del token: las reglas lo exigen.
+- Las reglas **solo permiten crear y leer**: no hay `update` ni `delete` (un
+  historial editable no es un historial).
+- Se consulta desde el Historial con el botón **Cambios** de cada fila.
+- Si la escritura de una entrada falla (red, reglas atrasadas), el folio se
+  guarda igual: perder una entrada nunca debe costar el conteo.
+
+### Vaciado destructivo (hallazgo B)
+
+Un cambio que deje **`folio` y `proveedor` vacíos a la vez** sobre un documento
+que sí los tenía se rechaza:
+
+- en el cliente, con el aviso «No se guardó: el cambio dejaría el folio sin
+  número y sin proveedor…» (no gasta red);
+- en `firestore.rules` (`cambioAuditable()`), salvo que quien guarda suba `rev`
+  incrementado y firme con su correo (vaciado deliberado, queda en el historial).
+
+### Purga automática de folios (> 7 días tras finalizar)
+
+| Aspecto | Cómo queda |
+|---|---|
+| Criterio | Folio en **Paso 5** y **≥ 7 días** desde `finalizadoEn`; si no existe esa marca (folios atrasados), desde `creado`. Definido en `depuracion.js` y replicado en `firestore.rules` (`folioVencido()`), verificado por `tests/esquema.test.cjs`. |
+| Sin excepciones | Se elimina aunque tenga diferencias, incidencias o comentarios, y sea de cualquier usuario. |
+| Mecanismo 1 (siempre activo) | La app purga al abrirse, **una vez al día por dispositivo**, sin bloquear la pantalla. Las reglas permiten a cualquier usuario activo borrar un folio **vencido de otro** (condición acotada: solo vencidos). |
+| Mecanismo 2 (recomendado) | Workflow programado **gratuito** `.github/workflows/purga-folios.yml` + `scripts/purgar-folios.mjs` con Firebase Admin SDK. No depende de que nadie abra la app. |
+
+Para activar el workflow (una sola vez):
+
+1. Google Cloud Console → proyecto `microinventarios-a7998` → **IAM y
+   administración → Cuentas de servicio** → *Crear cuenta de servicio* con los
+   roles **Cloud Datastore User** y **Firebase Admin SDK Administrator Service
+   Agent** → *Claves → Agregar clave → JSON* (se descarga el archivo).
+2. GitHub → repo → **Settings → Secrets and variables → Actions → New repository
+   secret**: nombre `FIREBASE_SERVICE_ACCOUNT`, valor = el JSON completo.
+3. Listo: corre todos los días a las 07:00 UTC y también a mano (*Actions →
+   Purga de folios vencidos → Run workflow*, con opción de *modo seco*).
+
+Comprobar en local sin borrar nada:
+
+```bash
+npm i --no-save firebase-admin
+node scripts/purgar-folios.mjs --seco
+```
+
+## App Check (paso manual pendiente)
+
+El código **no** inicializa App Check a propósito: si se activara en el cliente
+sin registrar antes el sitio en la consola, todas las llamadas quedarían
+rechazadas. Pasos, en este orden:
+
+1. Firebase Console → **App Check** → pestaña *Apps* → la app web →
+   **Registrar** con el proveedor **reCAPTCHA Enterprise**.
+2. Crear la clave del sitio en <https://www.google.com/recaptcha/admin> (tipo
+   *Puntuación*, dominio `microinventarios-a7998.web.app`). Google devuelve una
+   **clave de sitio** con forma `6L…`.
+3. En `firebase-config.js` añadir:
+   ```js
+   export const appCheckSiteKey = "6L..."; // reCAPTCHA Enterprise
+   ```
+   Para depurar en local se puede usar además
+   `self.FIREBASE_APPCHECK_DEBUG_TOKEN = true;` antes de cargar `app.js`.
+4. Añadir en `app.js` (arriba, junto a `initializeApp`):
+   ```js
+   import { initializeAppCheck, ReCaptchaEnterpriseProvider, getToken } from
+     "https://www.gstatic.com/firebasejs/10.12.2/firebase-app-check.js";
+   if (firebaseConfig.appCheckSiteKey) {
+     initializeAppCheck(app, {
+       provider: new ReCaptchaEnterpriseProvider(firebaseConfig.appCheckSiteKey),
+       isTokenAutoRefreshEnabled: true
+     });
+   }
+   ```
+5. Solo cuando la pestaña *API* de App Check muestre **«Verificadas»** en
+   Firestore, activar *Enforce* y (opcional) exigirlo en las reglas.
+6. Añadir `https://www.google.com/recaptcha/` y
+   `https://recaptchaenterprise.googleapis.com` a `connect-src` y
+   `script-src` de la CSP de `firebase.json`.
+
 ## Límites que imponen las reglas
 
 | Límite | Valor | Motivo |

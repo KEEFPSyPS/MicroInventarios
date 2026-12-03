@@ -416,3 +416,280 @@ test("update ajeno NO cambia el borrado, que sigue denegado para no-gerente (den
   const db = ctx("u1", OPERADOR).firestore();
   await assertFails(deleteDoc(doc(db, "auditorias", "aud-1")));
 });
+
+/* ===================== Fecha REAL, no solo formato (R6/L) ===================== */
+
+test("fecha con mes imposible (2026-99-99) se DENIEGA", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", OPERADOR, { fecha: "2026-99-99" })));
+});
+
+test("fecha con día 31 en un mes de 30 días (2026-04-31) se DENIEGA", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", OPERADOR, { fecha: "2026-04-31" })));
+});
+
+test("30 de febrero se DENIEGA y 29 de febrero bisiesto se PERMITE", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(setDoc(doc(db, "auditorias", "aud-2"), auditoria("u1", OPERADOR, { id: "aud-2", fecha: "2026-02-30" })));
+  await assertSucceeds(setDoc(doc(db, "auditorias", "aud-3"), auditoria("u1", OPERADOR, { id: "aud-3", fecha: "2028-02-29" })));
+});
+
+test("29 de febrero de un año NO bisiesto se DENIEGA", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", OPERADOR, { fecha: "2026-02-29" })));
+});
+
+test("31 de un mes de 31 días se PERMITE", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", OPERADOR, { fecha: "2026-07-31" })));
+});
+
+/* ===================== Cambio de paso libre (Paso 5 → anterior) ================ */
+
+test("el DUEÑO puede RETROCEDER el paso desde el 5 a cualquier anterior (permitido)", async () => {
+  await sembrar("aud-1", auditoria("u1", OPERADOR, { paso: 5, rev: 5 }));
+  const db = ctx("u1", OPERADOR).firestore();
+  for (const paso of [4, 3, 2, 1]) {
+    await assertSucceeds(updateDoc(doc(db, "auditorias", "aud-1"), { paso }));
+  }
+});
+
+/* ===================== Protección contra vaciado destructivo (R2/B) ============ */
+
+test("vaciar folio Y proveedor a la vez SIN rev (denegado: vaciado no auditado)", async () => {
+  await sembrar("aud-1", auditoria("u1", OPERADOR, { rev: 3 }));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(updateDoc(doc(db, "auditorias", "aud-1"), { folio: "", proveedor: "" }));
+});
+
+test("vaciar folio Y proveedor a la vez CON rev que avanza y firma (permitido)", async () => {
+  await sembrar("aud-1", auditoria("u1", OPERADOR, { rev: 3 }));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(
+    updateDoc(doc(db, "auditorias", "aud-1"), {
+      folio: "",
+      proveedor: "",
+      rev: 4,
+      actualizadoPor: OPERADOR,
+      actualizadoEn: serverTimestamp()
+    })
+  );
+});
+
+test("vaciar folio Y proveedor con rev que NO avanza (denegado)", async () => {
+  await sembrar("aud-1", auditoria("u1", OPERADOR, { rev: 3 }));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(
+    updateDoc(doc(db, "auditorias", "aud-1"), { folio: "", proveedor: "", rev: 3, actualizadoPor: OPERADOR })
+  );
+});
+
+test("vaciar SOLO el folio (dejando proveedor) sigue permitido sin rev (no es destructivo)", async () => {
+  await sembrar("aud-1", auditoria("u1", OPERADOR, { rev: 3 }));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(updateDoc(doc(db, "auditorias", "aud-1"), { folio: "" }));
+});
+
+test("rev que RETROCEDE (denegado: es el contador anti-carreras)", async () => {
+  await sembrar("aud-1", auditoria("u1", OPERADOR, { rev: 5 }));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(updateDoc(doc(db, "auditorias", "aud-1"), { rev: 4, actualizadoPor: OPERADOR }));
+});
+
+/* ===================== Historial de cambios (R2) ============================== */
+
+/* Payload de un cambio del historial tal como lo escribe app.js. */
+function cambioHist(over = {}) {
+  return {
+    por: OPERADOR,
+    en: serverTimestamp(),
+    detalle: "folio: 'F-001' → ''",
+    antes: { folio: "F-001" },
+    despues: { folio: "" },
+    ...over
+  };
+}
+
+function sembrarCambio(idCambio) {
+  return entorno.withSecurityRulesDisabled(async (c) => {
+    await setDoc(doc(c.firestore(), "auditorias", "aud-1", "historial", idCambio), {
+      por: OPERADOR,
+      en: new Date(),
+      detalle: "x",
+      antes: {},
+      despues: {}
+    });
+  });
+}
+
+test("cualquier usuario activo CREA una entrada del historial (permitido)", async () => {
+  await sembrar("aud-1", auditoria("u9", "otro@ejemplo.com"));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(setDoc(doc(db, "auditorias", "aud-1", "historial", "c1"), cambioHist()));
+});
+
+test("el historial se LEE con sesión activa (permitido)", async () => {
+  await sembrarCambio("c1");
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(getDoc(doc(db, "auditorias", "aud-1", "historial", "c1")));
+});
+
+test("historial SIN sesión (denegado)", async () => {
+  const db = anon().firestore();
+  await assertFails(setDoc(doc(db, "auditorias", "aud-1", "historial", "c1"), cambioHist()));
+});
+
+test("historial con `por` de OTRO correo (denegado: suplantación)", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(
+    setDoc(doc(db, "auditorias", "aud-1", "historial", "c1"), cambioHist({ por: "falso@ejemplo.com" }))
+  );
+});
+
+test("historial con `en` que NO es la hora del servidor (denegado)", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(
+    setDoc(doc(db, "auditorias", "aud-1", "historial", "c1"), cambioHist({ en: new Date(0) }))
+  );
+});
+
+test("historial con detalle demasiado largo (denegado)", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(
+    setDoc(doc(db, "auditorias", "aud-1", "historial", "c1"), cambioHist({ detalle: "x".repeat(1501) }))
+  );
+});
+
+test("el historial NO se puede MODIFICAR ni BORRAR (denegado)", async () => {
+  await sembrarCambio("c1");
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(updateDoc(doc(db, "auditorias", "aud-1", "historial", "c1"), { detalle: "otra cosa" }));
+  await assertFails(deleteDoc(doc(db, "auditorias", "aud-1", "historial", "c1")));
+});
+
+/* ===================== Purga de folios vencidos (Fase 4) ===================== */
+
+const DIA = 24 * 60 * 60 * 1000;
+
+/* Folio ajeno (de u9) con una antigüedad concreta respecto de AHORA. */
+function folioVencible(over = {}) {
+  return auditoria("u9", "otro@ejemplo.com", {
+    id: "aud-1",
+    paso: 5,
+    creado: Date.now() - 30 * DIA,
+    ...over
+  });
+}
+
+test("un USUARIO AJENO puede borrar un folio vencido (8 días desde finalizadoEn)", async () => {
+  await sembrar("aud-1", folioVencible({ finalizadoEn: Date.now() - 8 * DIA }));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(deleteDoc(doc(db, "auditorias", "aud-1")));
+});
+
+test("un folio atrasado SIN finalizadoEn se mide por `creado` (borrado permitido)", async () => {
+  await sembrar("aud-1", folioVencible());
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(deleteDoc(doc(db, "auditorias", "aud-1")));
+});
+
+test("un folio finalizado HACE 3 DÍAS no se puede borrar por un ajeno (denegado)", async () => {
+  await sembrar("aud-1", folioVencible({ finalizadoEn: Date.now() - 3 * DIA }));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(deleteDoc(doc(db, "auditorias", "aud-1")));
+});
+
+test("un folio VIEJO que aún NO llegó al Paso 5 no lo borra un ajeno (denegado)", async () => {
+  await sembrar("aud-1", folioVencible({ paso: 4 }));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(deleteDoc(doc(db, "auditorias", "aud-1")));
+});
+
+test("la purga NO exime al folio vencido de ser borrado por diferencias o comentarios", async () => {
+  await sembrar(
+    "aud-1",
+    folioVencible({
+      finalizadoEn: Date.now() - 30 * DIA,
+      partidas: [
+        { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "8", real: "8", motivo: "Faltó", comentario: "Revisar" }
+      ]
+    })
+  );
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(deleteDoc(doc(db, "auditorias", "aud-1")));
+});
+
+test("SIN sesión no se puede purgar un folio vencido (denegado)", async () => {
+  await sembrar("aud-1", folioVencible());
+  const db = anon().firestore();
+  await assertFails(deleteDoc(doc(db, "auditorias", "aud-1")));
+});
+
+test("finalizadoEn en el FUTURO (denegado al escribir)", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(
+    setDoc(
+      doc(db, "auditorias", "aud-1"),
+      auditoria("u1", OPERADOR, { finalizadoEn: Date.now() + 10 * DIA })
+    )
+  );
+});
+
+test("finalizadoEn con 5 MINUTOS de adelanto de reloj (permitido: margen de 15 min)", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(
+    setDoc(
+      doc(db, "auditorias", "aud-1"),
+      auditoria("u1", OPERADOR, { finalizadoEn: Date.now() + 5 * 60 * 1000 })
+    )
+  );
+});
+
+test("finalizadoEn con 14 MINUTOS de adelanto de reloj (permitido: sigue dentro del margen)", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(
+    setDoc(
+      doc(db, "auditorias", "aud-1"),
+      auditoria("u1", OPERADOR, { finalizadoEn: Date.now() + 14 * 60 * 1000 })
+    )
+  );
+});
+
+test("finalizadoEn con 1 HORA de adelanto (denegado: es una fecha futura real)", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertFails(
+    setDoc(
+      doc(db, "auditorias", "aud-1"),
+      auditoria("u1", OPERADOR, { finalizadoEn: Date.now() + 60 * 60 * 1000 })
+    )
+  );
+});
+
+test("finalizadoEn del pasado (permitido al escribir)", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(
+    setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", OPERADOR, { finalizadoEn: Date.now() - 1000 }))
+  );
+});
+
+/* ===================== Motivo (Paso 3) y comentario (Paso 4) ================= */
+/* `motivo` y `comentario` viajan DENTRO de cada partida. Las reglas validan la
+   forma de la lista (1..70); el tope de 300 de cada texto lo aplican app.js y
+   fusion.js (probado en tests/esquema.test.cjs). Aquí se comprueba que el
+   documento con esos campos se ACEPTA, porque es lo que la app escribe. */
+
+test("partida con motivo y comentario de 300 caracteres se guarda (permitido)", async () => {
+  const db = ctx("u1", OPERADOR).firestore();
+  const p = { pid: "p1", codigo: "A1", real: "5", motivo: "x".repeat(300), comentario: "y".repeat(300) };
+  await assertSucceeds(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", OPERADOR, { partidas: [p] })));
+});
+
+test("documento VIEJO sin motivo ni comentario se sigue actualizando (compatibilidad)", async () => {
+  await sembrar("aud-1", auditoria("u1", OPERADOR, { partidas: [{ pid: "p1", codigo: "A1", real: "5" }] }));
+  const db = ctx("u1", OPERADOR).firestore();
+  await assertSucceeds(updateDoc(doc(db, "auditorias", "aud-1"), { paso: 4 }));
+});
+
+
+

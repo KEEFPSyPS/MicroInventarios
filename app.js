@@ -4,7 +4,7 @@
  * Se sirve como archivo estático y lo carga <script type="module" src="./app.js">.
  * ======================================================================== */
 import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import {getFirestore,collection,doc,getDocs,deleteDoc,runTransaction,serverTimestamp,onSnapshot} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import {getFirestore,collection,doc,getDocs,runTransaction,serverTimestamp,onSnapshot} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import {getAuth,signInWithEmailAndPassword,signOut,onAuthStateChanged,setPersistence,browserLocalPersistence,browserSessionPersistence,sendEmailVerification} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 
 /* La configuración vive en ./firebase-config.js (no versionada; ver
@@ -16,7 +16,17 @@ import {firebaseConfig} from "./firebase-config.js";
 import {buscarRegistros, normalizarTexto} from "./busqueda.js";
 /* Política de FUSIÓN para el trabajo simultáneo: varios usuarios pueden capturar
    el MISMO folio y la escritura no debe pisar el trabajo del otro. Ver fusion.js. */
-import {fusionar, asignarPids, firmar, firma, marcarCampo, CAMPOS_MARCA} from "./fusion.js";
+import {fusionar,asignarPids,firmar,firma,marcarCampo,CAMPOS_MARCA,requiereConfirmacionDeVaciado} from "./fusion.js";
+/* Contrato ÚNICO de datos (topes, campos, motivo/comentario). Ver esquema.js.
+   Antes los topes vivían duplicados en app.js, fusion.js y firestore.rules. */
+import {MAX_PARTIDAS,TOPES,ULTIMO_PASO,textoLimitado,textosPartidaValidos} from "./esquema.js";
+/* Purga automática de folios vencidos (7 días tras finalizar). Ver depuracion.js. */
+import {esElegibleParaPurga} from "./depuracion.js";
+/* Reporte PDF (extraído de aquí para poder probarlo sin navegador). Ver reporte.js. */
+import {generarReporte, dibujarReporte} from "./reporte.js";
+/* Render del Historial (módulo puro, con pruebas). Ver historial.js. */
+import {cuerpoHistorial, vistaHistorial, cuentaBuscador} from "./historial.js";
+
 
 /* Si projectId queda vacío, la página guarda en este navegador (modo local). */
 const cloud = !!firebaseConfig.projectId && !!firebaseConfig.apiKey;
@@ -87,6 +97,12 @@ const AVISO_PERMISO = "No tienes permiso para guardar este folio con tu cuenta; 
    para no resucitar un folio que el otro dispositivo borró. */
 const CODIGO_FOLIO_BORRADO = "folio-eliminado";
 const AVISO_FOLIO_BORRADO = "Este folio fue eliminado desde otro dispositivo; tus cambios quedan solo en este dispositivo.";
+/* Aviso del VACIADO DESTRUCTIVO: un cambio que dejaría el folio sin folio y sin
+   proveedor a la vez (se perdería su identidad en el historial). Las reglas lo
+   rechazan; aquí se avisa antes de golpear la red, con lenguaje claro. */
+const CODIGO_VACIADO = "vaciado-destructivo";
+const AVISO_VACIADO = "No se guardó: el cambio dejaría el folio sin número y sin proveedor al mismo tiempo. " +
+  "Escribe al menos uno de los dos (si de verdad quieres vaciar el folio, hazlo campo por campo).";
 /* ¿Es el fallo de "folio eliminado desde otro dispositivo"? Se comprueba el código
    (que se conserva al envolver el error de la transacción) y, como red de
    seguridad, el propio texto del aviso. */
@@ -181,6 +197,168 @@ function authError(err){
   return "No se pudo iniciar sesión" + (c ? " ("+c+")" : "") + ": " + ((err && err.message) || String(err));
 }
 
+/* ===== Trazabilidad (R2): historial de cambios =====
+   `auditorias/{id}/historial/{cambioId}` guarda quién cambió qué. Es la evidencia
+   que faltaba cuando un campo se vaciaba (hallazgo B) y cuando un folio se borraba
+   (hallazgo B', ahora con soft delete). Las entradas son de SOLO creación: las
+   reglas no permiten update ni delete, así que no se pueden «limpiar».
+   El historial NUNCA rompe el guardado: si la escritura de una entrada falla (red,
+   reglas atrasadas), el folio se guarda igual. Perder una entrada es menos grave
+   que perder el conteo. */
+const TOPE_DETALLE = 1500;
+
+function recortarValor(v){
+  const s = typeof v === "string" ? v : v == null ? "" : JSON.stringify(v);
+  return s.length > 120 ? s.slice(0, 117) + "…" : s;
+}
+
+/* Texto legible de un cambio: qué campos cambiaron, con el valor anterior. Se
+   guarda en `detalle` (acotado a 1 500 caracteres por las reglas). */
+function detalleCambio(remoto, final){
+  const partes = [];
+  CAMPOS_MARCA.cabecera.forEach(k=>{
+    const antes = recortarValor(remoto && remoto[k]);
+    const ahora = recortarValor(final && final[k]);
+    if(antes !== ahora) partes.push(`${k}: "${antes}" → "${ahora}"`);
+  });
+  const psAntes = new Map((Array.isArray(remoto && remoto.partidas) ? remoto.partidas : []).map(p=>[p && p.pid, p]));
+  const psAhora = Array.isArray(final && final.partidas) ? final.partidas : [];
+  psAhora.forEach(p=>{
+    const antes = psAntes.get(p && p.pid);
+    CAMPOS_MARCA.partida.forEach(k=>{
+      const a = recortarValor(antes && antes[k]);
+      const b = recortarValor(p && p[k]);
+      if(a !== b) partes.push(`${(p && p.pid) || "?"}.${k}: "${a}" → "${b}"`);
+    });
+  });
+  const borradas = Array.isArray(final && final.borradas) ? final.borradas.length : 0;
+  if(borradas) partes.push(`partidas eliminadas: ${borradas}`);
+  return partes.join("; ").slice(0, TOPE_DETALLE);
+}
+
+/* Escribe la entrada del historial DENTRO de la misma transacción que el folio.
+   `por` es el correo del token y `en` la hora del SERVIDOR (serverTimestamp): las
+   reglas exigen exactamente eso. Devuelve true si quedó algo que registrar. */
+function registrarCambio(tx, refFolio, remoto, final, por){
+  const antes = remoto || {};
+  const detalle = detalleCambio(antes, final);
+  if(!detalle) return false;                 /* nada cambió: no se escribe ruido */
+  tx.set(doc(collection(refFolio, "historial")), {
+    por,
+    en: serverTimestamp(),
+    detalle,
+    antes: {
+      folio: String(antes.folio || "").slice(0, TOPES.folio),
+      proveedor: String(antes.proveedor || "").slice(0, TOPES.proveedor),
+      paso: Number(antes.paso) || 1
+    },
+    despues: {
+      folio: String(final.folio || "").slice(0, TOPES.folio),
+      proveedor: String(final.proveedor || "").slice(0, TOPES.proveedor),
+      paso: Number(final.paso) || 1
+    }
+  });
+  return true;
+}
+
+/* Entradas del historial de un folio, para mostrarlas en el Historial. Solo
+   lectura y, si falla (reglas viejas, red), devuelve [] sin romper la pantalla. */
+async function leerHistorial(id){
+  if(!cloud || !id) return [];
+  try{
+    const s = await conLimite(getDocs(collection(db, COL, id, "historial")), 15000, "leer el historial");
+    return s.docs
+      .map(d=>d.data())
+      .sort((a,b)=>marcaSello(b) > marcaSello(a) ? 1 : -1)
+      .slice(0, 8);
+  }catch(err){
+    return [];
+  }
+}
+
+/* ===== Purga automática de folios vencidos (Fase 4) =====
+   Un folio FINALIZADO (paso 5) al que le pasaron 7 días se elimina, siempre y sin
+   excepciones. Sin plan de pago no hay Cloud Functions, así que la purga la hace la
+   propia app al abrir (una vez al día por dispositivo) y, opcionalmente, un
+   workflow programado de GitHub Actions con Admin SDK (ver
+   scripts/purgar-folios.mjs). El criterio —qué folio es elegible— vive en
+   depuracion.js y firestore.rules lo replica para permitir el borrado de folios
+   AJENOS vencidos sin abrir una brecha de borrado arbitrario. */
+async function purgarFoliosVencidos(){
+  /* Solo en modo nube y con sesión: en modo local no hay «servidor» que limpiar y
+     sin sesión las reglas rechazarían el borrado. */
+  if(!cloud || !usuario) return 0;
+  const ahora = Date.now();
+  let previa = {};
+  try{ previa = JSON.parse(localStorage.getItem("purga_vista") || "{}") || {}; }catch(err){ previa = {}; }
+  /* Una vez al día por dispositivo: purgar en cada arranque castigaría la red
+     (una consulta y hasta N borrados) sin aportar nada. */
+  if(typeof previa.en === "number" && ahora - previa.en < 20 * 60 * 60 * 1000) return 0;
+  let lista;
+  try{ lista = await store.all(); }catch(err){ return 0; }
+  const objetivo = (Array.isArray(lista) ? lista : [])
+    .filter(a=>a && a.id && a.id !== A.id && esElegibleParaPurga(a, ahora));
+  let borrados = 0;
+  for(const a of objetivo){
+    /* `sinHistorial: true`: la purga por VENCIMIENTO no deja rastro adicional. El
+       borrado MANUAL del Historial sigue usando store.remove(id), que sí escribe
+       la constancia en `auditorias/{id}/historial` (R2). */
+    try{ await store.remove(a.id, { sinHistorial: true }); borrados++; }
+    catch(err){ /* sin permiso o red: se reintenta en el siguiente arranque */ }
+  }
+  try{ localStorage.setItem("purga_vista", JSON.stringify({ en: ahora, borrados })); }catch(err){}
+  return borrados;
+}
+
+/* ===== Historial de cambios de un folio (visor) =====
+   Se abre desde el Historial ("Ver cambios"). Construye los nodos con
+   createTextNode: nunca se inyecta con innerHTML texto que venga del servidor. */
+async function verHistorial(id){
+  const entradas = await leerHistorial(id);
+  const d = document.createElement("dialog");
+  d.className = "dlg";
+  const h = document.createElement("h2");
+  h.textContent = "Historial de cambios";
+  d.appendChild(h);
+  if(!entradas.length){
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.textContent = "Este folio no tiene cambios registrados (los cambios se empezaron a registrar con la versión actual).";
+    d.appendChild(p);
+  }else{
+    const ul = document.createElement("ul");
+    ul.className = "lista-historial";
+    entradas.forEach(e=>{
+      const li = document.createElement("li");
+      const quien = document.createElement("strong");
+      quien.textContent = (e && e.por) || "otra sesión";
+      const cuando = document.createElement("span");
+      cuando.className = "coincidencia-cant";
+      const ms = marcaSello(e && e.en);
+      cuando.textContent = " · " + (typeof ms === "number" && ms > 0 ? new Date(ms).toLocaleString("es-MX") : "");
+      li.appendChild(quien);
+      li.appendChild(cuando);
+      const detalle = document.createElement("p");
+      detalle.className = "hint mb-s";
+      detalle.textContent = (e && e.detalle) || "";
+      li.appendChild(detalle);
+      ul.appendChild(li);
+    });
+    d.appendChild(ul);
+  }
+  const bar = document.createElement("div");
+  bar.className = "bar";
+  const cerrarBtn = document.createElement("button");
+  cerrarBtn.className = "btn sec";
+  cerrarBtn.textContent = "Cerrar";
+  cerrarBtn.addEventListener("click", ()=>cerrar(d, "ok"));
+  bar.appendChild(cerrarBtn);
+  d.appendChild(bar);
+  d.addEventListener("click", ev=>{ if(ev.target === d) cerrar(d, "ok"); });
+  document.body.appendChild(d);
+  d.showModal();
+}
+
 const store = {
   async all(){
     if(!cloud) return JSON.parse(localStorage.getItem(COL)||"[]");
@@ -210,6 +388,16 @@ const store = {
        (`_m`/`_fb`), igual que en modo nube: son estado interno, no datos. */
     if(!cloud){ const l=await this.all(); const doc0=limpiarMarcas(a); const i=l.findIndex(x=>x.id===doc0.id); i<0?l.push(doc0):l[i]=doc0; localStorage.setItem(COL,JSON.stringify(l)); return; }
     const por = (usuario && usuario.email) || a.email || "";
+    /* Vaciado destructivo (hallazgo B): si el cambio deja `folio` y `proveedor`
+       vacíos sobre un folio que SÍ los tenía, se aborta con un mensaje claro en
+       lugar de llegar como permission-denied. Es la MISMA condición que aplica
+       firestore.rules (cambioAuditable), así que el servidor nunca lo rechaza
+       por sorpresa. */
+    if(requiereConfirmacionDeVaciado(a._remoto || null, a)) {
+      const err = new Error(AVISO_VACIADO);
+      err.code = CODIGO_VACIADO;
+      throw err;
+    }
     try{
       await conLimite(runTransaction(db, async tx=>{
         const ref = doc(db,COL,a.id);
@@ -239,8 +427,15 @@ const store = {
         const limpio = firmar(docFinal);
         delete limpio._m;
         delete limpio._fb;
+        /* Trazabilidad: la entrada del historial se escribe en la MISMA
+           transacción que el folio, así que o quedan los dos o no queda ninguno.
+           Si las reglas desplegadas aún no conocen la subcolección, la lectura del
+           historial falla pero el folio se guarda igual: perder una entrada del
+           historial nunca debe costar el conteo. Por eso va en su propio try. */
+        try{ registrarCambio(tx, ref, remoto, limpio, por); }catch(errHist){ void errHist; }
         tx.set(ref, limpio);
       }), 15000, "guardar");
+
     }catch(err){
       badgeError();
       /* Dentro de una transacción, un permiso denegado llega envuelto: el código
@@ -278,10 +473,53 @@ const store = {
       throw fallo;
     }
   },
-  async remove(id){
+  /* Elimina un folio con SOFT DELETE (R2): antes de borrar se marca en el
+     documento quién lo elimina y cuándo, y esa marca queda en el historial. Así
+     la evidencia no desaparece sin rastro y un despliegue posterior puede
+     revisarlo.
+
+     DOS MODOS, a propósito:
+       · Borrado MANUAL (Historial, dueño o gerencia) → `remove(id)`:
+         escribe la constancia en `auditorias/{id}/historial` dentro de la MISMA
+         transacción. Es el R2: un borrado a mano deja rastro.
+       · PURGA AUTOMÁTICA por vencimiento (Fase 4, `purgarFoliosVencidos()`) →
+         `remove(id, { sinHistorial: true })`: un folio de más de una semana ya
+         cumplió su ciclo y la purga NO deja rastro adicional (si lo dejara, el
+         historial crecería sin fin con folios vencidos).
+     El modo local (sin Firebase) siempre borra la copia del navegador. */
+  async remove(id, opciones){
+    const sinHistorial = !!(opciones && opciones.sinHistorial === true);
     if(!cloud){ const l=(await this.all()).filter(x=>x.id!==id); localStorage.setItem(COL,JSON.stringify(l)); return; }
+    const por = (usuario && usuario.email) || "";
     try{
-      await conLimite(deleteDoc(doc(db,COL,id)), 15000, "eliminar");
+      /* Marca + historial + borrado en UNA transacción: o queda constancia y el
+         folio se elimina, o no pasa nada. */
+      await conLimite(runTransaction(db, async tx=>{
+        const ref = doc(db,COL,id);
+        const snap = await tx.get(ref);
+        if(!snap.exists()) return;             /* ya no está: nada que borrar */
+        const remoto = snap.data();
+        /* La constancia solo se escribe en el borrado manual: la purga por
+           vencimiento borra el folio sin dejar una entrada nueva en `historial`. */
+        if(!sinHistorial){
+          try{
+            tx.set(doc(collection(ref, "historial")), {
+              por: por || "—",
+              en: serverTimestamp(),
+              detalle: ("Eliminado por " + (por || "usuario") + ": folio \"" +
+                        String(remoto.folio || "") + "\" · proveedor \"" +
+                        String(remoto.proveedor || "") + "\" · paso " + (Number(remoto.paso) || 1)).slice(0, TOPE_DETALLE),
+              antes: {
+                folio: String(remoto.folio || "").slice(0, TOPES.folio),
+                proveedor: String(remoto.proveedor || "").slice(0, TOPES.proveedor),
+                paso: Number(remoto.paso) || 1
+              },
+              despues: { folio: "", proveedor: "", paso: Number(remoto.paso) || 1 }
+            });
+          }catch(errHist){ void errHist; }
+        }
+        tx.delete(ref);
+      }), 15000, "eliminar");
     }catch(err){
       badgeError();
       /* Misma causa que en save(): la regla delete exige ser el dueño del
@@ -452,6 +690,14 @@ async function mostrarApp(u){
   }
   try{ await render(); }
   catch(err){ $app.innerHTML = `<div class="msg">${esc(err.message||err)}</div>`; }
+  /* PURGA AUTOMÁTICA de folios vencidos (Fase 4): un folio finalizado (Paso 5) al
+     que le pasaron 7 días se elimina sin excepciones. Se ejecuta al abrir la app,
+     una vez al día por dispositivo y SIN bloquear la pantalla: si tarda o falla, el
+     usuario ni se entera (y el workflow programado de GitHub Actions, si está
+     configurado, hace la misma limpieza con Admin SDK). */
+  purgarFoliosVencidos()
+    .then(borrados=>{ if(borrados > 0) console.info("Purga automática: " + borrados + " folio(s) vencidos eliminados."); })
+    .catch(()=>{});
   /* Si quedó un borrador local de un cierre inesperado, se ofrece recuperarlo. Va
      DESPUÉS del primer render (la pantalla ya está pintada) y exige sesión iniciada;
      si recupera algo, repinta. */
@@ -524,6 +770,19 @@ if(cloud){
 }
 
 /* ===== Utilidades ===== */
+/* ¿La partida tiene diferencia entre lo facturado y lo recibido? Es la condición
+   que exige el motivo en el Paso 3 (y el mismo criterio lo usa el Paso 5 para
+   resaltar la fila). Una partida sin capturar lo recibido NO tiene diferencia:
+   todavía no se puede saber. */
+function hayDiferenciaEsquema(p){
+  if(!p) return false;
+  const fact = p.fact === "" || p.fact == null ? null : Number(p.fact);
+  const recib = p.recib === "" || p.recib == null ? null : Number(p.recib);
+  if(fact == null || recib == null) return false;
+  if(!isFinite(fact) || !isFinite(recib)) return false;
+  return fact !== recib;
+}
+
 const $ = s=>document.querySelector(s);
 const num = v=>(v===""||v==null)?null:Number(v);
 const uid = ()=>Date.now().toString(36)+Math.random().toString(36).slice(2,5);
@@ -577,7 +836,7 @@ const hoy = ()=>{const d=new Date();d.setMinutes(d.getMinutes()-d.getTimezoneOff
    `realPV` (Piso de Ventas) y `realBR` (Bodega). `real` es la suma de ambas y se
    calcula solo (ver sumarReal()), para que el resto de la app (resultado, resumen,
    ajuste y PDF) siga trabajando con una única existencia total. */
-const linea0 = ()=>({codigo:"",desc:"",fact:"",recib:"",realPV:"",realBR:"",real:""});
+const linea0 = ()=>({codigo:"",desc:"",fact:"",recib:"",realPV:"",realBR:"",real:"",motivo:"",comentario:""});
 /* El responsable de la auditoría YA NO se captura: sale del correo de la sesión
    (usuario.email) y se persiste en `email`, que firestore.rules valida contra el
    token (d.email == request.auth.token.email). Por eso `blank()` no crea los
@@ -645,10 +904,14 @@ function resumen(list){
    un documento abierto desde el historial puede no traerlas y estos predicados
    rompían la pantalla. */
 const partidasSeguras = a=>Array.isArray(a&&a.partidas)?a.partidas:[];
-const PASOS = [
+const pasos = [
   {t:"Datos de la factura", ok:a=>!!(a.fecha&&String(a.proveedor||"").trim()&&String(a.folio||"").trim())},
   {t:"Partidas facturadas", ok:a=>{const ps=partidasSeguras(a);return ps.length>0&&ps.every(p=>p&&String(p.codigo||"").trim()&&String(p.desc||"").trim()&&num(p.fact)>0)}},
-  {t:"Recepción física", ok:a=>{const ps=partidasSeguras(a);return ps.length>0&&ps.every(p=>p&&p.recib!=="")}},
+  /* Paso 3: además de capturar lo recibido, toda partida con DIFERENCIA entre lo
+     facturado y lo recibido exige un MOTIVO (se anota en la misma fila). Si la
+     partida cuadra, no se pide nada. La regla vive en hayDiferencia() del
+     esquema, compartida con las pruebas. */
+  {t:"Recepción física", ok:a=>{const ps=partidasSeguras(a);return ps.length>0&&ps.every(p=>p&&p.recib!==""&&(!hayDiferenciaEsquema(p)||String(p.motivo||"").trim()))}},
   /* El verificador YA NO se captura ni se exige: sale del correo de la sesión y
      se autocompleta al entrar al Paso 4 (ver sincronizarVerificador()). Se dejó de
      pedir como requisito para que el paso avance con solo el conteo PV/BR; una
@@ -656,8 +919,42 @@ const PASOS = [
   {t:"Conteo en anaquel", ok:a=>{const ps=partidasSeguras(a);return ps.length>0&&ps.every(p=>p&&p.realPV!==""&&p.realBR!=="")}},
   {t:"Hallazgos y reporte", ok:()=>true}
 ];
-const ULTIMO = PASOS.length; /* 5: se usa en las guardas de paso en lugar de un 6 fijo */
-const puede = (a,n)=>PASOS.slice(0,n-1).every(p=>p.ok(a));
+const ULTIMO = pasos.length; /* 5: se usa en las guardas de paso en lugar de un 6 fijo */
+/* Navegación libre entre pasos.
+   · La barra de pasos y los botones de paso están SIEMPRE habilitados: se puede
+     volver a cualquier paso para corregir algo (antes, desde el Paso 5, la barra
+     quedaba deshabilitada y el retroceso no se guardaba: fusionar() devolvía el
+     máximo y la pantalla volvía al 5).
+   · `puede()` se conserva para saber si un paso está "listo" (lo usan los avisos),
+     pero NO bloquea la navegación.
+   · El paso elegido se GUARDA al momento (irAPaso): así el cambio sobrevive a un
+     recargado, a un eco de onSnapshot o a un autoguardado posterior, y queda
+     registrado en el historial de cambios. */
+function puede(a,n){ return pasos.slice(0,n-1).every(p=>p.ok(a)); }
+
+/* El verificador del Paso 4 se asigna solo (ver sincronizarVerificador). El
+   `puede()` anterior queda expuesto por si otra parte del código o una prueba
+   necesita saber si un paso está "listo" sin navegar. */
+void puede;
+
+/* Pone A.paso, repinta y persiste. La pantalla se pinta ANTES de guardar: el
+   usuario nunca espera a la red para cambiar de paso. Devuelve el resultado del
+   guardado (false si no había nada que guardar o si la escritura se rechazó; el
+   motivo queda en el indicador, como en cualquier otro guardado). */
+async function irAPaso(n){
+  const paso = Math.min(ULTIMO, Math.max(1, Math.trunc(num(n)) || 1));
+  if(!A) return false;
+  A.paso = paso;
+  render();
+  /* En el Historial no se captura; sin sesión no hay escritura posible. */
+  if(vista !== "nueva" || !usuario) return false;
+  return guardar();
+}
+
+/* Alias de ESQUEMA (no de escritura): varios puntos del código y las pruebas ya
+   usan `PASOS` como la tabla de pasos. Se publica el mismo array —no una copia—
+   para que cualquier cambio se vea en los dos nombres. */
+const PASOS = pasos;
 
 /* El verificador del Paso 4 sale de la sesión, igual que el Responsable del Paso 1:
    NO se captura a mano. Se autocompleta con el correo de quien tiene la sesión
@@ -676,9 +973,12 @@ function sincronizarVerificador(){
 
 let A = blank(), vista = "nueva", msg = "";
 /* Se activa si al normalizar hubo que recortar partidas sobrantes (>20). */
-/* Tope de partidas por auditoría. DEBE coincidir con el tope de partidasValidas()
-   en firestore.rules (mismo número de posiciones indexadas). */
-const MAX_PARTIDAS = 70;
+/* Días que se conserva un folio finalizado antes de la purga automática. Coincide
+   con SEMANA_MS de depuracion.js y con los 604800000 ms de firestore.rules. */
+const DIAS_RETENCION = 7;
+
+/* Tope de partidas por auditoría. Vive en esquema.js (importado arriba) para que
+   app.js, fusion.js y firestore.rules hablen del MISMO número: 70. */
 /* Topes de la CARGA MÚLTIPLE de XML en el Paso 1: 20 archivos por lote y 5 MB por
    archivo. Se comprueban ANTES de leer cada archivo para no cargar en memoria un
    comprobante enorme ni procesar un lote desmedido. */
@@ -736,6 +1036,12 @@ function normalizar(a){
      hubiera dejado el 6, un documento antiguo en el Paso 6 quedaría apuntando a
      un paso que ya no existe y la pantalla saldría en blanco. */
   a.paso = Math.min(ULTIMO, Math.max(1, Math.trunc(num(a.paso) || 1)));
+  /* La marca `finalizadoEn` sella el instante en que el folio llegó al Paso 5
+     (cierre del ciclo). Es la referencia de la purga automática de folios
+     vencidos (7 días; ver depuracion.js) y SOLO se pone una vez: retroceder de
+     paso no la borra. Los folios atrasados que no la tengan se miden por
+     `creado`. */
+  if(a.paso >= ULTIMO_PASO && !(Number(a.finalizadoEn) > 0)) a.finalizadoEn = Date.now();
   a.creado = Math.trunc(num(a.creado)) > 0 ? Math.trunc(num(a.creado)) : Date.now();
   /* Las reglas aceptan como máximo 20 partidas. Si un documento antiguo trajera
      más (o se abriera desde un JSON manipulado), slice(0,20) descartaría filas
@@ -763,6 +1069,11 @@ function normalizar(a){
       recib:  cantidad(p && p.recib),
       realPV: migrado ? cantidad(p && p.real) : realPV,
       realBR: realBR,
+      /* Textos nuevos por partida (Paso 3 = motivo de la incidencia; Paso 4 =
+         comentario discreto). Son OPCIONALES: un documento viejo se normaliza
+         con "" y las reglas lo aceptan así. El tope es el de esquema.js. */
+      motivo:     textoLimitado(p && p.motivo, TOPES.motivo),
+      comentario: textoLimitado(p && p.comentario, TOPES.comentario)
     };
     fila.real = sumarReal(fila);
     /* Identificador ESTABLE de la partida (ver fusion.js). Los documentos viejos
@@ -780,7 +1091,8 @@ function normalizar(a){
    Las reglas rechazan cualquier partida con codigo vacío, así que una auditoría
    recién abierta (con la fila en blanco) todavía NO se puede guardar.
    Se replica aquí ese mínimo para avisar antes de intentar la escritura,
-   incluyendo los topes de longitud de codigo (60) y desc (300).
+   incluyendo los topes de longitud de codigo (60) y desc (300) y el tope de los
+   textos por partida (motivo/comentario, 300 cada uno; ver esquema.js).
    OJO: `linea` y `encargado` NO se comprueban: son campos OPCIONALES (la app ya
    no los captura) y firestore.rules los acepta ausentes o válidos. Exigirlos aquí
    bloquearía auditorías que Firestore SÍ aceptaría. */
@@ -793,7 +1105,8 @@ function guardable(a){
   return ps.every(p=>p
     && String(p.codigo||"").trim() && String(p.codigo||"").length <= TOPE_CODIGO
     && String(p.desc||"").trim() && String(p.desc||"").length <= TOPE_DESC
-    && num(p.fact) > 0);
+    && num(p.fact) > 0
+    && textosPartidaValidos(p));
 }
 
 /* ¿Se puede GUARDAR MIENTRAS SE CAPTURA? Versión laxa de guardable().
@@ -817,7 +1130,8 @@ function guardableBorrador(a){
     && String(p.recib??"").length <= 12
     && String(p.real??"").length  <= 12
     && String(p.realPV??"").length <= 12
-    && String(p.realBR??"").length <= 12);
+    && String(p.realBR??"").length <= 12
+    && textosPartidaValidos(p));
 }
 
 async function guardar(){
@@ -845,6 +1159,12 @@ async function guardar(){
   /* Trazabilidad: quién capturó y cuándo, para que un reporte no se pueda atribuir a otro. */
   if(usuario){ A.uid = usuario.uid; A.email = usuario.email || ""; }
   A.actualizado = Date.now();
+  /* Copia del documento REMOTO para la comprobación de vaciado destructivo
+     (folio + proveedor vacíos a la vez). Se rellena al adoptar el folio en
+     elegirAbierto() y en cada eco remoto de onSnapshot; si no hay copia, la
+     comparación simplemente no aplica (documento nuevo). Va en `_remoto`, una
+     marca de estado que firmar()/limpiarMarcas() descartan antes de escribir. */
+  A._remoto = A._remoto || null;
   /* Se omite la escritura mientras el documento no cumpla el esquema: si se
      enviara, las reglas lo rechazarían con permission-denied y el usuario vería
      un error que en realidad solo significa "aún no termino de capturar".
@@ -864,6 +1184,14 @@ async function guardar(){
      Aquí el motivo se usa TAL CUAL, porque ya explica qué pasa y qué hacer. */
   }catch(err){
     const detalle = ((err && err.message) || "").trim();
+    /* Vaciado destructivo (folio y proveedor vacíos a la vez): aviso fijo con la
+       acción concreta. No es red ni permisos, y reintentar no lo arregla. */
+    if((err && err.code) === CODIGO_VACIADO){
+      rechazoGuardado = AVISO_VACIADO;
+      autoguardadoMsg = AVISO_VACIADO;
+      actualizarIndicador();
+      return false;
+    }
     /* Folio eliminado desde otro dispositivo: aviso FIJO, se detiene el
        autoguardado de este folio y el trabajo local se conserva tal cual (no se
        descarta, no se reintenta y no se recrea el folio). Se comprueba ANTES que
@@ -1025,11 +1353,14 @@ function marcarPartida(i, campo){
 }
 
 /* Copia sin marcas de fusión, para el modo local y para el respaldo de emergencia:
-   `_m` y `_fb` son estado interno, nunca deben viajar ni quedar en localStorage. */
+   `_m` y `_fb` son estado interno, nunca deben viajar ni quedar en localStorage.
+   `_remoto` es la foto del último documento del servidor (solo para detectar el
+   vaciado destructivo): tampoco se persiste. */
 function limpiarMarcas(a){
   const d = firmar(a);
   d._fb = a && a._fb;
   delete d._m;
+  delete d._remoto;
   return d;
 }
 
@@ -1169,9 +1500,12 @@ function render(){
   $("#nHist").classList.toggle("on",vista==="hist");
   if(vista==="hist") return renderHist();
   const n=A.paso;
-  const steps = PASOS.map((p,i)=>{
-    const k=i+1, ok=k<n&&p.ok(A);
-    return `<button data-go="${k}" class="${k===n?"on":""} ${ok?"done":""}" ${puede(A,k)?"":"disabled"}><b>Paso ${k}</b>${p.t}</button>`;
+  /* La barra de pasos permite volver a CUALQUIER paso (ya no se deshabilita el
+     que aún no se ha completado: se puede revisar y corregir en cualquier orden).
+     `done` marca los que ya están completos; `on`, el actual. */
+  const steps = pasos.map((p,i)=>{
+    const k=i+1, ok=p.ok(A);
+    return `<button data-go="${k}" class="${k===n?"on":""} ${ok?"done":""}" aria-current="${k===n?"step":"false"}"><b>Paso ${k}</b>${p.t}</button>`;
   }).join("");
   $("#app").innerHTML = `<div class="steps">${steps}</div><div class="card">${paso(n)}</div>${msg?`<div class="msg">${esc(msg)}</div>`:""}`;
   msg="";
@@ -1235,14 +1569,37 @@ function paso(n){
     <div class="tw"><table><caption class="sr">Partidas de la factura</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">Cant. facturada</th><th scope="col"><span class="sr">Acciones</span></th></tr>
     ${filas((p,i)=>`<tr><td><input data-i="${i}" data-k="codigo" aria-label="Código de la partida ${i+1}" value="${esc(p.codigo)}"></td><td><input data-i="${i}" data-k="desc" aria-label="Descripción de la partida ${i+1}" value="${esc(p.desc)}"></td><td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="fact" aria-label="Cantidad facturada de la partida ${i+1}" value="${esc(p.fact)}"></td><td><button class="btn del" data-del="${i}" ${A.partidas.length<2?"disabled":""}>Quitar</button></td></tr>`)}
     </table></div><div class="bar"><button class="btn sec" id="add" ${A.partidas.length>=MAX_PARTIDAS?"disabled":""}>Agregar partida</button>${A.partidas.length>=MAX_PARTIDAS?`<span class="hint">Máximo ${MAX_PARTIDAS} partidas por auditoría.</span>`:""}${botonOtroFolio()}</div>${nav()}`;
-  if(n===3) return `<h2>Recepción física</h2><p class="hint">Cuenta lo que realmente llegó, pieza por pieza, y captura la cantidad recibida de cada partida.</p>
-    <div class="tw"><table><caption class="sr">Recepción física por partida</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">Facturada</th><th scope="col" class="n">Recibida</th><th scope="col" class="n">Diferencia</th></tr>
-    ${filas((p,i)=>`<tr><td>${esc(p.codigo)}</td><td>${esc(p.desc)}</td><td class="n">${esc(p.fact)}</td><td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="recib" aria-label="Cantidad recibida de la partida ${i+1}" value="${esc(p.recib)}"></td><td class="n" data-d="${i}">${p.recib===""?"":`<span class="${cls(dR(p))}">${fmt(dR(p))}</span>`}</td></tr>`)}
+  if(n===3) return `<h2>Recepción física</h2><p class="hint">Cuenta lo que realmente llegó, pieza por pieza, y captura la cantidad recibida de cada partida.
+    Si una partida <strong>no cuadra</strong> con lo facturado, escribe el <strong>motivo de la incidencia</strong>:
+    es obligatorio para continuar (si la partida cuadra, no se pide nada).</p>
+    <div class="tw"><table><caption class="sr">Recepción física por partida</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">Facturada</th><th scope="col" class="n">Recibida</th><th scope="col" class="n">Diferencia</th><th scope="col">Motivo de la incidencia</th></tr>
+    ${filas((p,i)=>{
+      const dif = hayDiferenciaEsquema(p);
+      /* El cuadro de motivo se pinta SIEMPRE (así no se pierde el foco al teclear),
+         pero solo es exigible —y se resalta— cuando hay diferencia. */
+      return `<tr class="${dif?"hall":""}"><td>${esc(p.codigo)}</td><td>${esc(p.desc)}</td><td class="n">${esc(p.fact)}</td>` +
+        `<td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="recib" aria-label="Cantidad recibida de la partida ${i+1}" value="${esc(p.recib)}"></td>` +
+        `<td class="n" data-d="${i}">${p.recib===""?"":`<span class="${cls(dR(p))}">${fmt(dR(p))}</span>`}</td>` +
+        `<td><input data-i="${i}" data-k="motivo" maxlength="${TOPE_MOTIVO}" aria-label="Motivo de la incidencia de la partida ${i+1}" aria-required="${dif?"true":"false"}" placeholder="${dif?"Obligatorio: explica la diferencia":"Solo si hay diferencia"}" value="${esc(p.motivo)}">` +
+        `<span class="contador" data-c="${i}" hidden>${esc(String(p.motivo||"").length)}/${TOPE_MOTIVO}</span></td></tr>`;
+    })}
     </table></div>${navTodos(botonOtroFolio())}`;
-  if(n===4) return `<h2>Conteo en anaquel</h2><p class="hint">Lo hace el verificador, por separado de quien recibió la mercancía. Las cantidades esperadas no se muestran para que el conteo sea independiente. Cuenta la existencia de cada código <strong>dividida por ubicación</strong>: las piezas del <strong>Piso de Ventas (PV)</strong> y las de la <strong>Bodega (BR)</strong>; el total se suma solo. El verificador se asigna solo con tu sesión.</p>
+  if(n===4) return `<h2>Conteo en anaquel</h2><p class="hint">Lo hace el verificador, por separado de quien recibió la mercancía. Las cantidades esperadas no se muestran para que el conteo sea independiente. Cuenta la existencia de cada código <strong>dividida por ubicación</strong>: las piezas del <strong>Piso de Ventas (PV)</strong> y las de la <strong>Bodega (BR)</strong>; el total se suma solo. El verificador se asigna solo con tu sesión.
+    Si quieres, agrega un <strong>comentario por artículo</strong> con el ícono <span class="ico-com" aria-hidden="true">💬</span> (máximo ${TOPE_COMENTARIO} caracteres).</p>
     <div class="grid"><label>Verificador<input value="${esc((usuario&&usuario.email)||A.verificador||"")}" readonly aria-readonly="true" title="Se asigna solo con tu sesión"></label></div>
-    <div class="tw"><table><caption class="sr">Conteo en anaquel por partida (PV y BR)</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">PV · Piso de Ventas</th><th scope="col" class="n">BR · Bodega</th><th scope="col" class="n">Total real</th></tr>
-    ${filas((p,i)=>`<tr><td>${esc(p.codigo)}</td><td>${esc(p.desc)}</td><td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="realPV" aria-label="Existencia en Piso de Ventas de la partida ${i+1}" value="${esc(p.realPV)}"></td><td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="realBR" aria-label="Existencia en Bodega de la partida ${i+1}" value="${esc(p.realBR)}"></td><td class="n" data-t="${i}">${p.real===""?"":esc(p.real)}</td></tr>`)}
+    <div class="tw"><table><caption class="sr">Conteo en anaquel por partida (PV y BR)</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">PV · Piso de Ventas</th><th scope="col" class="n">BR · Bodega</th><th scope="col" class="n">Total real</th><th scope="col"><span class="sr">Comentario del artículo</span></th></tr>
+    ${filas((p,i)=>{
+      const tiene = String(p.comentario||"").trim().length > 0;
+      return `<tr><td>${esc(p.codigo)}</td><td>${esc(p.desc)}</td>` +
+        `<td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="realPV" aria-label="Existencia en Piso de Ventas de la partida ${i+1}" value="${esc(p.realPV)}"></td>` +
+        `<td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="realBR" aria-label="Existencia en Bodega de la partida ${i+1}" value="${esc(p.realBR)}"></td>` +
+        `<td class="n" data-t="${i}">${p.real===""?"":esc(p.real)}</td>` +
+        /* Ícono DISCRETO: un 💬 pequeño que despliega el cuadro de comentario.
+           Si ya hay comentario guardado, se marca con un punto (aria-label lo dice). */
+        `<td class="td-com"><button type="button" class="ico-com ${tiene?"on":""}" data-com="${i}" aria-expanded="${tiene?"true":"false"}" aria-controls="com-${i}" title="${tiene?"Ver o editar el comentario":"Agregar un comentario"}">💬<span class="sr">${tiene?"Comentario guardado":"Sin comentario"}</span></button>` +
+        `<div class="com-caja" id="com-${i}" ${tiene?"":"hidden"}><input data-i="${i}" data-k="comentario" maxlength="${TOPE_COMENTARIO}" aria-label="Comentario del artículo ${esc(p.codigo)}" placeholder="Comentario del artículo" value="${esc(p.comentario)}">` +
+        `<span class="contador" data-cc="${i}">${esc(String(p.comentario||"").length)}/${TOPE_COMENTARIO}</span></div></td></tr>`;
+    })}
     </table></div>${navTodos(botonOtroFolio())}`;
   /* n===5 es AHORA la pantalla de hallazgos: el antiguo paso de captura de SICAR
      desapareció, así que no hay ningún bloque intermedio que devolver aquí. */
@@ -1255,10 +1612,11 @@ function paso(n){
       <div class="kpi"><span>Piezas sobrantes</span><strong>${r.sobr}</strong></div>
     </div>
     ${bloqueAjuste(r)}
-    <div class="tw"><table><caption class="sr">Hallazgos y resultado por partida</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">Fact.</th><th scope="col" class="n">Recib.</th><th scope="col" class="n">Real PV</th><th scope="col" class="n">Real BR</th><th scope="col" class="n">Real total</th><th scope="col">Resultado</th></tr>
-    ${filas(p=>`<tr class="${resultado(p)==="Conforme"?"":"hall"}"><td>${esc(p.codigo)}</td><td>${esc(p.desc)}</td><td class="n">${p.fact}</td><td class="n">${p.recib}</td><td class="n">${p.realPV===""?"—":p.realPV}</td><td class="n">${p.realBR===""?"—":p.realBR}</td><td class="n">${p.real}</td><td>${resultado(p)}</td></tr>`)}
+    <div class="tw"><table><caption class="sr">Hallazgos y resultado por partida</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">Fact.</th><th scope="col" class="n">Recib.</th><th scope="col" class="n">Real PV</th><th scope="col" class="n">Real BR</th><th scope="col" class="n">Real total</th><th scope="col">Resultado</th><th scope="col">Incidencias y comentarios</th></tr>
+    ${filas(p=>`<tr class="${resultado(p)==="Conforme"?"":"hall"}"><td>${esc(p.codigo)}</td><td>${esc(p.desc)}</td><td class="n">${esc(p.fact)}</td><td class="n">${esc(p.recib)}</td><td class="n">${p.realPV===""?"—":esc(p.realPV)}</td><td class="n">${p.realBR===""?"—":esc(p.realBR)}</td><td class="n">${esc(p.real)}</td><td>${resultado(p)}</td><td class="td-nota">${notaPartida(p)}</td></tr>`)}
     </table></div>
-    <div class="bar"><button class="btn sec" data-go="4">Anterior</button><span class="row">${botonOtroFolio()}<button class="btn" id="pdf">Descargar PDF</button></span></div>`;
+    <p class="hint">Puedes volver a cualquier paso con la barra de arriba o con <strong>Anterior</strong>: el avance se guarda tal como lo dejes.</p>
+    <div class="bar"><button class="btn sec" data-go="4">Anterior</button><span class="row">${botonOtroFolio()}<button class="btn sec" id="compartir" title="Enviar el PDF sin descargarlo">Compartir PDF</button><button class="btn" id="pdf">Descargar PDF</button></span></div>`;
 }
 
 /* ¿Vale la pena guardar lo que hay en pantalla? Misma condición que usa el botón
@@ -1293,13 +1651,15 @@ function avisoSinGuardar(){
    "sin guardar" se apagaría solo y el avance se perdería en silencio. */
 function huella(a){
   return [a && a.folio, a && a.fecha, a && a.proveedor, a && a.email,
-          a && a.verificador, a && a.paso,
+          a && a.verificador, a && a.paso, a && a.finalizadoEn,
           /* Se incluyen los campos de la partida (ya sin `sicar`): si se dejara
              fuera alguno, capturarlo no cambiaría la huella y el aviso de
              "sin guardar" no aparecería (y el usuario perdería el dato al salir).
+             `motivo` y `comentario` entran también: son datos que el usuario
+             escribe y deben disparar el autoguardado como cualquier otro.
              El `pid` entra también: fusionar por partida puede reordenar o anexar
              filas del otro usuario y eso debe contar como un cambio que guardar. */
-          partidasSeguras(a).map(p=>[p&&p.pid,p&&p.codigo,p&&p.desc,p&&p.fact,p&&p.recib,p&&p.realPV,p&&p.realBR,p&&p.real].join("\u0001")).join("\u0002")
+          partidasSeguras(a).map(p=>[p&&p.pid,p&&p.codigo,p&&p.desc,p&&p.fact,p&&p.recib,p&&p.realPV,p&&p.realBR,p&&p.real,p&&p.motivo,p&&p.comentario].join("\u0001")).join("\u0002")
          ].join("\u0000");
 }
 
@@ -1389,6 +1749,12 @@ function elegirAbierto(a){
   vista = "nueva";
   const p = Math.min(ULTIMO, Math.max(1, Math.trunc(num(A.paso))||1));
   A.paso = p;
+  /* Se recuerda el documento del servidor tal como llegó: sirve para detectar un
+     vaciado destructivo (folio y proveedor vacíos a la vez) antes de escribir. */
+  A._remoto = JSON.parse(JSON.stringify(a));
+  /* Todo lo que venga del servidor está ya a salvo: la huella parte de aquí para
+     que el autoguardado no reescriba lo mismo ni dispare un aviso de cambios. */
+  A.hist = huella(A);
   msg = p>1
     ? `Folio ${A.folio||"sin folio"} reabierto: continúa en el Paso ${p}, donde lo dejaste.`
     : `Folio ${A.folio||"sin folio"} reabierto.`;
@@ -1416,7 +1782,7 @@ let _cancelarFolio = null;  /* función para cancelar la escucha anterior */
 let folioDesconocido = false; /* el folio escuchado todavía NO existe en el servidor
                                  (recién abierto, sin primer guardado): si de pronto
                                  existe, es que otro dispositivo lo creó. */
-var folioRemoto = null;     /* último documento recibido del servidor */
+let folioRemoto = null;     /* último documento recibido del servidor */
 
 /* Un folio se pisa solo si NO hay nada local pendiente. `autoguardando` cubre la
    escritura en vuelo y `huella(A) === A.hist` significa "no hay cambios nuevos". */
@@ -1478,17 +1844,15 @@ function suscribirFolio(id){
        fijado: sin esto, el PRIMER cambio ajeno real se confundiría con el eco. */
     const ecoPropio = huella(normalizar(JSON.parse(JSON.stringify(d)))) === huella(A);
     if(puedoPisar()){
-      /* Nada local pendiente: se adopta el documento remoto tal cual y se repinta,
-         conservando el paso en el que el usuario estaba (nunca retrocede). Esto cubre
-         tanto el eco propio como cualquier cambio ajeno que llegue sin captura en curso:
-         al final la pantalla queda EXACTAMENTE como el servidor. */
-      const pasoPrevio = Math.max(1, Math.trunc(num(A.paso)) || 1);
+      /* Nada local pendiente: se adopta el documento remoto tal cual y se repinta.
+         El PASO ya NO se fuerza al máximo: el paso es del usuario (pudo retroceder
+         a propósito) y forzarlo aquí deshacía ese retroceso en la pantalla. */
       /* La copia en pantalla, ANTES de adoptar: sirve para saber si el cambio remoto
          aporta algo (si es idéntico, es el eco de esta misma pestaña y no hay nada
          que anunciar, ni siquiera con el correo del propio usuario). */
       const enPantalla = huella(A);
       A = normalizar(JSON.parse(JSON.stringify(d)));
-      A.paso = Math.max(pasoPrevio, A.paso);
+      A._remoto = JSON.parse(JSON.stringify(d));
       A.hist = huella(A);
       folioRemoto = d;
       /* Al adoptar, la pantalla queda EXACTAMENTE como el servidor: no hay nada
@@ -1611,56 +1975,13 @@ async function renderHist(){
      que hay que retomar, y antes se perdía entre los registros completos. */
   const enCaptura = list.filter(a=>!completa(a));
   const terminadas = list.filter(a=>completa(a));
-  const filasDe = (arr, mapaPartidas)=>arr.map(a=>{
-    /* Cada fila se pincha a sí misma: un documento antiguo con un campo
-       faltante solo afecta su propia fila, no toda la tabla. */
-    let html;
-    try{
-      const r=resumen([a]);
-      html = `<tr><td>${esc(a.fecha)}</td><td>${esc(a.email||a.encargado||"")}</td><td>${esc(a.folio)}${completa(a)?"":`<span class="avance">En captura · Paso ${Math.min(ULTIMO,Math.max(1,num(a.paso)||1))}</span>`}</td><td>${esc(a.proveedor)}</td><td class="n">${completa(a)?r.hall:"—"}</td><td class="row"><button class="btn ${completa(a)?"sec":""}" data-open="${esc(a.id)}">${completa(a)?"Abrir":"Reanudar"}</button><button class="btn sec" data-pdf="${esc(a.id)}" ${completa(a)?"":"disabled"}>PDF</button><button class="btn del" data-rm="${esc(a.id)}">Eliminar</button></td></tr>`;
-    }catch(e){
-      html = `<tr><td colspan="6">Registro con datos incompletos (id ${esc(a&&a.id)}). Ábrelo para corregirlo o elíminalo.</td></tr>`;
-    }
-    /* Fila extra SOLO si el filtro marcó partidas concretas de este registro. */
-    const marcadas = mapaPartidas && mapaPartidas.get(a.id);
-    if(marcadas && marcadas.length){
-      html += `<tr class="fila-coincidencia"><td colspan="6"><span class="coincidencia-et">Coincide en:</span><ul class="coincidencia-lista" data-match="${esc(a.id)}"></ul></td></tr>`;
-    }
-    return html;
-  }).join("");
-  /* Etiqueta que da contexto al renglón: en la tabla plana anterior no se sabía
-     si un hallazgo "0" era un conteo o una auditoría sin terminar. */
-  const separador = t=>`<tr><td colspan="6" class="fila-sep">${t}</td></tr>`;
-  /* Arma el conjunto de filas (con o sin filtro). `filtrado` es el resultado de
-     buscarRegistros(): [{registro, partidas}]. Devuelve el HTML del tbody y un
-     mapa id→[índices] con las partidas que coincidieron (para la fila extra). */
-  const cuerpoDe = filtrado=>{
-    const enFiltro = new Set(filtrado.map(x=>x.registro));
-    const captura = enCaptura.filter(a=>enFiltro.has(a));
-    const term = terminadas.filter(a=>enFiltro.has(a));
-    if(!filtrado.length){
-      return {html:`<tr><td colspan="6">Ningún registro coincide con la búsqueda. Prueba con otra palabra, otro día o borra el texto.</td></tr>`, mapa:new Map()};
-    }
-    const mapa = new Map();
-    filtrado.forEach(x=>{ if(x.partidas && x.partidas.length) mapa.set(x.registro.id, x.partidas); });
-    const html = (captura.length?separador(`En captura — retómalas donde las dejaste (${captura.length})`)+filasDe(captura, mapa):"")
-      + (term.length?separador(`Terminadas (${term.length})`)+filasDe(term, mapa):"");
-    return {html: html || `<tr><td colspan="6">Aún no hay auditorías. Empieza una desde “Auditoría del día”.</td></tr>`, mapa};
-  };
-  $("#app").innerHTML = `<div class="card"><h2>Historial y reportes</h2>
-    <p class="hint mb-10">Puedes trabajar en varios folios a la vez: deja uno a medias,
-    empieza el siguiente y vuelve después con <strong>Reanudar</strong>. Cada avance de paso se guarda solo.</p>
-    <div class="row row-h"><label>Reporte del día<input type="date" id="dia" value="${hoy()}"></label><button class="btn" id="pdfDia">Descargar PDF del día</button><button class="btn sec" id="nuevaDesdeHist">Empezar auditoría nueva</button></div>
-    <div class="buscador">
-      <label class="sr" for="buscarHist">Buscar en el historial</label>
-      <input type="search" id="buscarHist" class="buscador-input" placeholder="Buscar por proveedor, folio, fecha o artículo…" autocomplete="off" aria-describedby="buscarCuenta">
-      <button type="button" class="btn sec" id="limpiarHist" hidden>Limpiar</button>
-      <span id="buscarCuenta" class="buscador-cuenta" role="status" aria-live="polite" aria-atomic="true"></span>
-    </div>
-    <p class="hint mb-10">Al abrir una auditoría puedes capturar el folio <strong>a mano</strong> o cargar el <strong>XML/PDF</strong> de la factura.</p>
-    <div class="tw"><table><caption class="sr">Historial de auditorías</caption><thead><tr><th scope="col">Fecha</th><th scope="col">Responsable</th><th scope="col">Folio</th><th scope="col">Proveedor</th><th scope="col" class="n">Hallazgos</th><th scope="col"><span class="sr">Acciones</span></th></tr></thead>
-    <tbody id="histCuerpo"></tbody>
-    </table></div></div>${msg?`<div class="msg" role="status" aria-live="polite" aria-atomic="true">${esc(msg)}</div>`:""}`;
+  /* Las funciones que usa historial.js viven aquí: se pasan explícitas para que el
+     módulo siga siendo puro y probable fuera del navegador. */
+  const deps = { esc, completa, resumen, ultimo: ULTIMO, num };
+  /* Arma el conjunto de filas (con o sin filtro) con cuerpoHistorial(): devuelve
+     { html, mapa } donde `mapa` son las partidas que coincidieron con la búsqueda. */
+  const cuerpoDe = filtrado=>cuerpoHistorial(filtrado, enCaptura, terminadas, deps);
+  $("#app").innerHTML = vistaHistorial({ hoy, esc, aviso: msg });
   /* Repinta SOLO el cuerpo de la tabla y el contador. Así el input no pierde el
      foco mientras el usuario escribe (no se reconstruye toda la tarjeta). */
   const pintarCuerpo = texto=>{
@@ -1696,13 +2017,10 @@ async function renderHist(){
       });
     });
     const cuenta = document.getElementById("buscarCuenta");
-    if(cuenta){
-      cuenta.textContent = texto
-        ? `${filtrado.length} de ${list.length} registro${list.length===1?"":"s"}`
-        : "";
-    }
+    const resumenCuenta = cuentaBuscador(texto, filtrado.length, list.length);
+    if(cuenta) cuenta.textContent = resumenCuenta.texto;
     const btn = document.getElementById("limpiarHist");
-    if(btn) btn.hidden = !texto;
+    if(btn) btn.hidden = !resumenCuenta.limpiarVisible;
   };
   /* Estado inicial (sin filtro): se pinta todo el cuerpo una vez. */
   pintarCuerpo("");
@@ -1735,7 +2053,26 @@ document.addEventListener("input",e=>{
   else if(t.dataset.i!==undefined && t.dataset.k){
     const i=+t.dataset.i, k=t.dataset.k, p=partidasSeguras(A)[i];
     if(!p) return;
-    p[k]=t.value;
+    /* Los textos por partida tienen tope propio (300). El input ya trae
+       maxlength, pero un pegado o un valor inyectado podría rebasarlo: se recorta
+       aquí, igual que hace normalizar(), para que el servidor nunca rechace el
+       documento por longitud. */
+    if(k==="motivo" || k==="comentario"){
+      const tope = k==="motivo" ? TOPE_MOTIVO : TOPE_COMENTARIO;
+      p[k]=String(t.value == null ? "" : t.value).slice(0, tope);
+      if(t.value !== p[k]) t.value = p[k];
+      /* Contador visible: "123/300". Se muestra al escribir (la caja del motivo
+         lo lleva oculto hasta que haga falta). */
+      const cont = document.querySelector(`[data-c="${i}"], [data-cc="${i}"]`);
+      if(cont){ cont.hidden = k==="motivo"; cont.textContent = p[k].length + "/" + tope; }
+      /* El ícono del comentario se marca en cuanto hay texto. */
+      if(k==="comentario"){
+        const ico = document.querySelector(`[data-com="${i}"]`);
+        if(ico) ico.classList.toggle("on", p[k].trim().length > 0);
+      }
+    } else {
+      p[k]=t.value;
+    }
     /* Entra en la lista blanca de campos marcables (`real` se deriva; `pid` es la
        identidad de la fila y no se toca con el teclado). */
     if(CAMPOS_MARCA.partida.includes(k)) marcarPartida(i,k);
@@ -1746,9 +2083,19 @@ document.addEventListener("input",e=>{
       p.real=sumarReal(p);
       const c=document.querySelector(`[data-t="${t.dataset.i}"]`); if(c) c.textContent=p.real===""?"":p.real;
     }
-    if(k==="recib"){const c=document.querySelector(`[data-d="${t.dataset.i}"]`);if(c)c.innerHTML=p.recib===""?"":`<span class="${cls(dR(p))}">${fmt(dR(p))}</span>`;}
+    /* Diferencia de recepción (Paso 3): si el usuario teclea lo recibido, la fila
+       pasa a "con diferencia" y el motivo se vuelve obligatorio. Se refresca la
+       celda de la diferencia y el modo del motivo sin repintar la tabla. */
+    if(k==="recib"){
+      const c=document.querySelector(`[data-d="${t.dataset.i}"]`);
+      if(c) c.innerHTML=p.recib===""?"":`<span class="${cls(dR(p))}">${fmt(dR(p))}</span>`;
+      const fila = t.closest ? t.closest("tr") : null;
+      if(fila) fila.classList.toggle("hall", hayDiferenciaEsquema(p));
+      const inpMotivo = document.querySelector(`[data-i="${i}"][data-k="motivo"]`);
+      if(inpMotivo) inpMotivo.setAttribute("aria-required", hayDiferenciaEsquema(p) ? "true" : "false");
+    }
   } else return;
-  const s=$("#sig"); if(s) s.disabled=!PASOS[A.paso-1].ok(A);
+  const s=$("#sig"); if(s) s.disabled=!pasos[A.paso-1].ok(A);
   /* Autoguardado: cada tecla/valor dispara (con retardo) la escritura, para que
      cerrar la pestaña nunca pierda lo capturado. */
   programarAutoguardado();
@@ -1800,18 +2147,20 @@ document.addEventListener("change", async e=>{
      Si esto se dejara al "Guardar y continuar", cerrar la pestaña aquí perdía el
      folio entero. Solo aplica a la pantalla de captura (vista "nueva"): en el
      historial el mismo id de campo aparece en los filtros del reporte, y no debe
-     dispararse un guardado desde ahí. */
+     dispararse un guardado desde ahí.
+     NOTA: el cambio de paso por la BARRA (`data-go` sin `data-f`) no pasa por aquí;
+     lo maneja el listener de clic, que permite retroceder libremente. */
   if(t.dataset && t.dataset.go !== undefined && t.dataset.f && vista === "nueva"){
     const k = +t.dataset.go;
     /* El tope sale del número de pasos (5) y no de un 6 fijo: con el 6 se seguiría
        aceptando un salto a un paso que ya no existe. */
-    if(k >= 1 && k <= ULTIMO && puede(A,k) && A.paso !== k){
-      const anterior = A.paso;
+    if(k >= 1 && k <= ULTIMO && A.paso !== k){
       A.paso = k;
       /* `guardar()` no lanza: devuelve false cuando el documento todavía no cumple
-         el esquema. Aquí no se avisa nada: el aviso de "sin guardar" del Paso 1 ya
-         lo explica, y el usuario no pidió guardar todavía. */
-      if(!await guardar()) A.paso = anterior;
+         el esquema. Aquí NO se revierte el paso: volver a un paso anterior es
+         legítimo y el aviso de "sin guardar" ya explica qué falta. Revertirlo era
+         justo lo que hacía que el retroceso "no funcionara". */
+      await guardar();
     }
     return;
   }
@@ -1961,14 +2310,50 @@ document.addEventListener("click",async e=>{
       A = blank(); msg = "Folio guardado en el historial. Captura el siguiente."; vista = "nueva"; return render();
     }
     if(b.id==="nHist"){desuscribirFolio();vista="hist";return render();}
-    if(b.dataset.go){const k=+b.dataset.go;if(k>=1&&puede(A,k)){A.paso=k;return render();}}
+    /* Navegación entre pasos: LIBRE en los dos sentidos. Se guarda el paso elegido
+       al momento (irAPaso), así que volver del Paso 5 a uno anterior queda en
+       Firestore y no lo revierte ningún eco ni ningún autoguardado posterior. */
+    if(b.dataset.go!==undefined){
+      const k=+b.dataset.go;
+      if(k>=1 && k<=ULTIMO && k!==A.paso) await irAPaso(k);
+      return;
+    }
+    /* Ícono discreto de comentario (Paso 4): despliega u oculta la caja de texto
+       del artículo, sin repintar la tabla (no se pierde el foco ni lo tecleado). */
+    if(b.dataset.com!==undefined){
+      const caja = document.getElementById("com-" + b.dataset.com);
+      if(caja){
+        caja.hidden = !caja.hidden;
+        b.setAttribute("aria-expanded", caja.hidden ? "false" : "true");
+        if(!caja.hidden){
+          const inp = caja.querySelector("input");
+          if(inp) inp.focus();
+        }
+      }
+      return;
+    }
+    /* "Ver cambios": historial de auditoría del folio (solo lectura). */
+    if(b.dataset.hist){
+      return verHistorial(b.dataset.hist);
+    }
     if(b.id==="add"){
       if(A.partidas.length<MAX_PARTIDAS) A.partidas.push(linea0());
       else msg="El límite es "+MAX_PARTIDAS+" partidas por auditoría.";
       return render();
     }
     if(b.dataset.del){A.partidas.splice(+b.dataset.del,1);return render();}
+    /* Avanzar de paso: se valida el paso actual (por eso el botón "Guardar y
+       continuar" solo se habilita cuando el paso está completo) y se guarda el
+       avance. Retroceder es libre y va por data-go. */
     if(b.id==="sig"){
+      if(!pasos[A.paso-1].ok(A)){
+        /* El motivo de la incidencia es el requisito nuevo del Paso 3: sin él no
+           se avanza y se dice exactamente por qué. */
+        msg = A.paso===3
+          ? "Escribe el motivo de la incidencia en cada partida que no cuadre (las piezas recibidas no coinciden con lo facturado)."
+          : "Completa los datos de este paso para continuar.";
+        return render();
+      }
       const anterior = A.paso;
       A.paso=Math.min(ULTIMO,A.paso+1);
       /* Al avanzar de paso se intenta persistir el avance; si el documento aún no
@@ -1977,8 +2362,12 @@ document.addEventListener("click",async e=>{
          Como el borrador ya SÍ se guarda, el avance de cada folio queda en
          Firestore y se puede dejar a medias y retomar después. */
       const guardado = await guardar();
+      /* Llegar al Paso 5 CIERRA el ciclo: es el instante que cuenta la purga de
+         folios vencidos (7 días). Normalizar() ya dejó `finalizadoEn`. */
       msg = guardado
-        ? `Avance guardado. Puedes empezar otro folio cuando quieras: este quedará en el historial como “En captura · Paso ${A.paso}”.`
+        ? (A.paso===ULTIMO
+            ? `Folio finalizado. Queda disponible ${DIAS_RETENCION} días; después se elimina automáticamente.`
+            : `Avance guardado. Puedes empezar otro folio cuando quieras: este quedará en el historial como “En captura · Paso ${A.paso}”.`)
         : (anterior>=2
             ? "No se guardó el avance: revisa que cada partida tenga código, descripción y cantidad facturada."
             : "Avance sin guardar todavía: completa fecha, proveedor y folio.");
@@ -2007,7 +2396,7 @@ document.addEventListener("click",async e=>{
            pregunta antes de perder el avance. */
         if(hayAvance(A)){
           const ok = await guardar();
-          if(!ok && !confirm("El folio en pantalla no se puede guardar todavía (revisa fecha, línea, proveedor y folio).\n\nSi abres el folio pendiente, este avance se perderá.\n¿Continuar de todos modos?")) return;
+          if(!ok && !confirm("El folio en pantalla no se puede guardar todavía (revisa fecha, proveedor y folio).\n\nSi abres el folio pendiente, este avance se perderá.\n¿Continuar de todos modos?")) return;
         }
         if(window._folioPendiente){
           const l = (window._list||[]).find(x=>x.id===window._folioPendiente) || null;
@@ -2042,11 +2431,28 @@ document.addEventListener("click",async e=>{
       return render();
     }
     if(b.id==="pdf"){
-      /* Antes de generar el reporte se persiste; si el documento no cumple el
-         esquema se avisa y no se produce un PDF incompleto que parezca válido. */
+      /* Antes de generar el reporte se persiste; el motivo de un fallo de guardado
+         ya viene explicado por guardar() (permisos, red, vaciado…), así que se
+         respeta en lugar de sustituirlo por un texto genérico. */
       const guardado = await guardar();
-      if(!guardado){ msg = "Para generar el reporte, completa fecha, línea, proveedor y al menos una partida con código, descripción y cantidad facturada."; return render(); }
-      return crearPDF([A],`Folio ${A.folio} · ${A.proveedor}`);
+      if(!guardado){ msg = rechazoGuardado || "Para generar el reporte, completa fecha, proveedor y al menos una partida con código, descripción y cantidad facturada."; return render(); }
+      crearPDF([A],`Folio ${A.folio} · ${A.proveedor}`);
+      msg = "PDF generado: revisa la carpeta de descargas de este dispositivo.";
+      return render();
+    }
+    /* COMPARTIR el PDF sin descargarlo primero (Paso 5). En móviles con Web Share
+       de archivos se abre la hoja del sistema; en escritorio se descarga, se avisa
+       y se abre la vista previa (ver compartirPDF). */
+    if(b.id==="compartir"){
+      const guardado = await guardar();
+      if(!guardado){ msg = rechazoGuardado || "Para compartir el reporte, completa fecha, proveedor y al menos una partida con código, descripción y cantidad facturada."; return render(); }
+      let r = "descargado";
+      try{ r = await compartirPDF([A],`Folio ${A.folio} · ${A.proveedor}`); }
+      catch(err){ msg = (err && err.message) || String(err); return render(); }
+      msg = r === "compartido" ? "PDF enviado a la hoja de compartir del sistema."
+          : r === "cancelado" ? "No se compartió el PDF (cerraste la hoja de compartir). El folio no cambia."
+          : "Este navegador no permite compartir archivos directamente: el PDF se DESCARGÓ y se abrió su vista previa.";
+      return render();
     }
     if(b.dataset.open){
       /* Si el registro ya no existe en la lista (lo borró otro usuario mientras
@@ -2162,8 +2568,21 @@ const cantidadTexto = v=>{
   return s.length <= 12 ? s : String(Math.trunc(n)).slice(0, 12);
 };
 const limpia = s=>String(s??"").replace(/\s+/g," ").trim();
-/* Topes de longitud que impone firestore.rules a cada partida. */
-const TOPE_DESC = 300, TOPE_CODIGO = 60;
+/* Topes de longitud que impone firestore.rules a cada partida. Los números viven
+   en esquema.js (TOPE_CODIGO/TOPE_DESC equivalentes a TOPES.codigo/TOPES.desc). */
+const TOPE_DESC = TOPES.desc, TOPE_CODIGO = TOPES.codigo;
+/* Topes de los textos NUEVOS por partida (Paso 3 y Paso 4). El mismo 300 que
+   valida esquema.js y que aceptan las reglas. */
+const TOPE_MOTIVO = TOPES.motivo, TOPE_COMENTARIO = TOPES.comentario;
+
+/* Nota legible de una partida: motivo de la incidencia (Paso 3) y comentario
+   (Paso 4). Se pinta en el Paso 5 y en el Historial. Todo va escapado. */
+function notaPartida(p){
+  const partes = [];
+  if(String((p && p.motivo) || "").trim()) partes.push(`<strong>Motivo:</strong> ${esc(p.motivo)}`);
+  if(String((p && p.comentario) || "").trim()) partes.push(`<em>Comentario:</em> ${esc(p.comentario)}`);
+  return partes.join("<br>");
+}
 
 /* --- XML CFDI 3.3 / 4.0 --- */
 function extraerXML(texto){
@@ -2678,51 +3097,76 @@ function avisoPdf(){
     "o genera el reporte desde otra red. El resto de la aplicación sigue funcionando.";
 }
 
-function crearPDF(list,titulo){
+/* Reporte PDF. El dibujo vive en reporte.js (módulo con pruebas); aquí solo se
+   valida que las librerías del CDN estén cargadas, se genera el documento y se
+   entrega. Devuelve { doc, nombre } para que el llamador decida qué hacer
+   (descargar o compartir). */
+function generarPDF(list, titulo){
   if(!pdfListo()) throw new Error(avisoPdf());
-  /* Solo se reportan auditorías con captura completa: un documento a medias
-     produciría un PDF con cifras engañosas. */
-  const utiles = (list||[]).filter(a=>a && completa(a));
-  if(!utiles.length) throw new Error("No hay auditorías completas que reportar. Termina la captura (pasos 1 a 5) antes de generar el PDF.");
-  list = utiles;
-  const {jsPDF}=window.jspdf, d=new jsPDF({unit:"pt",format:"letter"});
-  const W=d.internal.pageSize.getWidth(), H=d.internal.pageSize.getHeight(), M=40;
-  d.setFillColor(27,36,48); d.rect(0,0,W,70,"F");
-  d.setTextColor(255); d.setFont("helvetica","bold"); d.setFontSize(17);
-  d.text("Reporte de hallazgos: microinventario de recepción",M,32);
-  d.setFont("helvetica","normal"); d.setFontSize(10);
-  d.text(titulo,M,50); d.text("Emitido: "+new Date().toLocaleString("es-MX"),W-M,50,{align:"right"});
-  d.setTextColor(27,36,48);
-  /* El reporte solo lleva la tabla de artículos auditados de cada folio: se
-     eliminaron las tablas "Resumen general" y "Conteo total para ajuste de
-     inventario" (y sus textos y notas) porque repetían, fuera de contexto, las
-     cifras de cada auditoría. Se conserva el encabezado del reporte, el encabezado
-     de cada folio con la línea Responsable/Verificó, la tabla de artículos y las
-     firmas. La lista de folios empieza justo bajo el encabezado. */
-  let y=90;
-  list.forEach((a)=>{
-    if(y>H-200){d.addPage();y=50;}
-    d.setFont("helvetica","bold"); d.setFontSize(11);
-    d.text(`Folio ${a.folio} | ${a.proveedor} | Responsable ${a.email||a.encargado||"—"} | ${a.fecha}`,M,y);
-    d.setFont("helvetica","normal"); d.setFontSize(9);
-    d.text(`Responsable: ${a.email||a.encargado||"—"}    Verificó: ${a.verificador}`,M,y+13);
-    d.autoTable({startY:y+20,margin:{left:M,right:M},theme:"grid",styles:{fontSize:8,cellPadding:4},headStyles:{fillColor:[31,92,122]},
-      head:[["Código","Descripción","Fact.","Recib.","Dif. recep.","Real PV","Real BR","Real total","Resultado"]],
-      body:a.partidas.map(p=>[p.codigo,p.desc,p.fact,p.recib,fmt(dR(p)),p.realPV===""?"—":p.realPV,p.realBR===""?"—":p.realBR,p.real,resultado(p)]),
-      columnStyles:{2:{halign:"right"},3:{halign:"right"},4:{halign:"right"},5:{halign:"right"},6:{halign:"right"},7:{halign:"right"}},
-      didParseCell:h=>{ if(h.section==="body"&&h.row.raw[8]!=="Conforme"){h.cell.styles.fillColor=[251,234,229];} }});
-    y=d.lastAutoTable.finalY+26;
-    if(y>H-70){d.addPage();y=90;}
-    d.setDrawColor(27,36,48); d.setFontSize(8);
-    [[a.email||a.encargado||"","Responsable"],[a.verificador,"Verificador"],["","Gerencia"]].forEach((s,i)=>{
-      const x=M+i*175; d.line(x,y,x+150,y); d.text(s[0]||" ",x,y+11); d.text(s[1],x,y+22);
-    });
-    y+=52;
+  if(!window.jspdf.jsPDF.API || !window.jspdf.jsPDF.API.autoTable){
+    /* autoTable se registra como plugin de jsPDF al cargarse: sin él la tabla de
+       artículos no se dibujaría y el PDF saldría sin partidas. */
+    throw new Error(avisoPdf());
+  }
+  return generarReporte(list, titulo, (utiles, tit, d)=>{
+    const doc = d || new window.jspdf.jsPDF({ unit: "pt", format: "letter" });
+    dibujarReporte(utiles, tit, doc);
+    return doc;
   });
-  const n=d.getNumberOfPages();
-  for(let i=1;i<=n;i++){d.setPage(i);d.setFontSize(8);d.setTextColor(93,107,120);d.text(`Página ${i} de ${n}`,W-M,H-20,{align:"right"});}
-  d.save(`hallazgos_${list.length===1?"folio_"+list[0].folio:"dia"}_${list[0].fecha}.pdf`);
 }
+
+/* Descarga el PDF (comportamiento de siempre). Devuelve el nombre del archivo. */
+function crearPDF(list, titulo){
+  const { doc, nombre } = generarPDF(list, titulo);
+  doc.save(nombre);
+  return nombre;
+}
+
+/* ¿Se puede compartir un ARCHIVO PDF con este navegador? La Web Share API de
+   archivos solo existe en algunos móviles/navegadores (Android Chrome, Safari
+   iOS 15+). Se comprueba de verdad: tener `navigator.share` no garantiza que
+   acepte archivos (`navigator.canShare` es la prueba). */
+function puedeCompartirPDF(archivo){
+  try{
+    return !!(navigator.canShare && navigator.share && archivo && navigator.canShare({ files: [archivo] }));
+  }catch(err){ return false; }
+}
+
+/* COMPARTIR el PDF sin descargarlo primero (Paso 5).
+   · Si el navegador sabe compartir archivos: se abre la hoja de compartir del
+     sistema con el PDF adjunto.
+   · Si no (escritorio, navegadores sin soporte): se DESCARGA el archivo, se avisa
+     con claridad y se abre la vista previa en una pestaña nueva.
+   · Si el usuario cancela la hoja de compartir, no es un error: no se hace nada. */
+async function compartirPDF(list, titulo){
+  const { doc, nombre } = generarPDF(list, titulo);
+  let archivo = null;
+  try{
+    const blob = doc.output("blob");
+    archivo = new File([blob], nombre, { type: "application/pdf" });
+  }catch(err){ archivo = null; }
+  if(archivo && puedeCompartirPDF(archivo)){
+    try{
+      await navigator.share({ files: [archivo], title: titulo, text: "Reporte de hallazgos" });
+      return "compartido";
+    }catch(err){
+      /* AbortError = el usuario cerró la hoja de compartir: no es un fallo. */
+      if(err && err.name === "AbortError") return "cancelado";
+      /* Cualquier otro fallo cae al camino de descarga + vista previa. */
+    }
+  }
+  /* Descarga directa (la app sigue funcionando aunque el sistema no comparta). */
+  doc.save(nombre);
+  /* Vista previa: se abre el PDF en una pestaña nueva. Si el navegador bloquea la
+     pestaña (popup), no pasa nada: el archivo ya se descargó. */
+  try{
+    const url = URL.createObjectURL(doc.output("blob"));
+    window.open(url, "_blank", "noopener");
+    setTimeout(()=>URL.revokeObjectURL(url), 60000);
+  }catch(err){ /* sin vista previa: la descarga ya quedó hecha */ }
+  return "descargado";
+}
+
 
 /* El arranque lo dispara onAuthStateChanged: con sesión pinta la app, sin sesión pinta el login. */
 if(!cloud) render();

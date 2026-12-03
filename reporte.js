@@ -1,0 +1,201 @@
+/* ===========================================================================
+ * reporte.js — Generación del PDF de hallazgos (módulo SIN DOM ni red directa).
+ * ---------------------------------------------------------------------------
+ * Extraído de app.js (auditoría 2026-10-17, R5) para poder probarlo sin
+ * navegador: recibe las auditorías, una función de dibujo que inyecta app.js y
+ * devuelve el documento jsPDF junto con el nombre de archivo sugerido.
+ *
+ * Si se omite `dibujar`, el módulo crea su propio jsPDF con `window.jspdf` y
+ * `window.jspdf.jsPDF.API.autoTable` (los scripts de cdnjs de index.html). Los
+ * tests le pasan un doble, así que NO necesitan cargar las librerías reales.
+ *
+ * Estructura del reporte (sin tablas resumen, decisión del 2026-10):
+ *   encabezado oscuro + título · por folio: línea de identificación, tabla de
+ *   artículos (con el motivo de la incidencia y el comentario cuando existen) y
+ *   líneas de firma · numeración de páginas al pie.
+ * ======================================================================== */
+
+/* Estilos de jsPDF para no repetir números mágicos en cada llamada. */
+const M = 40;                      /* margen */
+const COLOR_TINTA = [27, 36, 48];
+const COLOR_CABECERA_TABLA = [31, 92, 122];
+const COLOR_HALLAZGO = [251, 234, 229];
+const COLOR_PIE = [93, 107, 120];
+
+/* ¿La auditoría se puede reportar? Solo las COMPLETAS: un documento a medias
+   produciría un PDF con cifras engañosas. Se replica `completa()` de app.js
+   (recib y real capturados en todas las partidas) sin depender de ella. */
+export function completaParaReporte(a) {
+  const ps = Array.isArray(a && a.partidas) ? a.partidas : [];
+  return ps.length > 0 && ps.every((p) => p && p.recib !== "" && p.real !== "");
+}
+
+/* Signo explícito para las diferencias (+2 / -1 / 0). */
+const fmtDif = (n) => (n > 0 ? "+" + n : String(n));
+
+/* Diferencia de recepción: recibido − facturado. */
+function dRPartida(p) {
+  const num = (v) => (v === "" || v == null ? null : Number(v));
+  return num(p.recib) - num(p.fact);
+}
+
+/* Texto de resultado de una partida (Conforme / Faltante / Sobrante). */
+function resultadoPartida(p) {
+  const r = dRPartida(p);
+  const t = [];
+  if (r < 0) t.push("Faltante en recepción");
+  if (r > 0) t.push("Sobrante en recepción");
+  return t.length ? t.join(" / ") : "Conforme";
+}
+
+/* Motivo y comentario del artículo en una sola celda legible. Devuelve "" si la
+   partida no tiene ninguno (documentos viejos), para no ensuciar la tabla. */
+export function notaDePartida(p) {
+  const motivo = String((p && p.motivo) || "").trim();
+  const comentario = String((p && p.comentario) || "").trim();
+  if (!motivo && !comentario) return "";
+  const partes = [];
+  if (motivo) partes.push("Motivo: " + motivo);
+  if (comentario) partes.push("Comentario: " + comentario);
+  return partes.join("\n");
+}
+
+/* Nombre del archivo: un folio concreto o el reporte del día. */
+export function nombreArchivo(list) {
+  const a = list[0] || {};
+  const sufijo = list.length === 1 ? "folio_" + (a.folio || "") : "dia";
+  return `hallazgos_${sufijo}_${a.fecha || ""}.pdf`;
+}
+
+/* Genera el reporte completo y devuelve { doc, nombre }.
+   Parámetros:
+     list    : auditorías a reportar (se filtran a las COMPLETAS).
+     titulo  : texto bajo el encabezado.
+     dibujar : función opcional `(list, titulo, d) => doc` que app.js inyecta
+               con la jsPDF que ya validó (pdfListo()). Si falta, se usa
+               window.jspdf. Lanza un Error en español si algo no está listo. */
+export function generarReporte(list, titulo, dibujar) {
+  const utiles = (Array.isArray(list) ? list : []).filter((a) => a && completaParaReporte(a));
+  if (!utiles.length) {
+    throw new Error(
+      "No hay auditorías completas que reportar. Termina la captura (pasos 1 a 5) antes de generar el PDF."
+    );
+  }
+  let doc = null;
+  if (typeof dibujar === "function") {
+    doc = dibujar(utiles, titulo, null) || { save() {}, output() { return null; } };
+  } else {
+    /* `globalThis` en lugar de `window`: este módulo también corre en Node, donde
+       window no existe y la referencia directa rompería la carga. */
+    const api = typeof globalThis !== "undefined" && globalThis.jspdf ? globalThis.jspdf : null;
+    if (!api || typeof api.jsPDF !== "function") {
+      throw new Error(
+        "No se pudieron cargar las librerías del PDF (jspdf desde cdnjs). " +
+          "Revisa que el navegador o la red no estén bloqueando cdnjs.cloudflare.com, " +
+          "o genera el reporte desde otra red. El resto de la aplicación sigue funcionando."
+      );
+    }
+    doc = new api.jsPDF({ unit: "pt", format: "letter" });
+    dibujarReporte(utiles, titulo, doc);
+  }
+  return { doc, nombre: nombreArchivo(utiles) };
+}
+
+/* Dibujo real sobre un jsPDF ya creado. Es la parte que vivía en crearPDF(). */
+export function dibujarReporte(list, titulo, d) {
+  const W = d.internal.pageSize.getWidth();
+  const H = d.internal.pageSize.getHeight();
+  d.setFillColor(COLOR_TINTA[0], COLOR_TINTA[1], COLOR_TINTA[2]);
+  d.rect(0, 0, W, 70, "F");
+  d.setTextColor(255);
+  d.setFont("helvetica", "bold");
+  d.setFontSize(17);
+  d.text("Reporte de hallazgos: microinventario de recepción", M, 32);
+  d.setFont("helvetica", "normal");
+  d.setFontSize(10);
+  d.text(titulo, M, 50);
+  d.text("Emitido: " + new Date().toLocaleString("es-MX"), W - M, 50, { align: "right" });
+  d.setTextColor(COLOR_TINTA[0], COLOR_TINTA[1], COLOR_TINTA[2]);
+
+  let y = 90;
+  list.forEach((a) => {
+    if (y > H - 200) {
+      d.addPage();
+      y = 50;
+    }
+    d.setFont("helvetica", "bold");
+    d.setFontSize(11);
+    d.text(
+      `Folio ${a.folio} | ${a.proveedor} | Responsable ${a.email || a.encargado || "—"} | ${a.fecha}`,
+      M,
+      y
+    );
+    d.setFont("helvetica", "normal");
+    d.setFontSize(9);
+    d.text(`Responsable: ${a.email || a.encargado || "—"}    Verificó: ${a.verificador || "—"}`, M, y + 13);
+    d.autoTable({
+      startY: y + 20,
+      margin: { left: M, right: M },
+      theme: "grid",
+      styles: { fontSize: 8, cellPadding: 4 },
+      headStyles: { fillColor: COLOR_CABECERA_TABLA },
+      head: [[
+        "Código", "Descripción", "Fact.", "Recib.", "Dif. recep.",
+        "Real PV", "Real BR", "Real total", "Resultado", "Incidencia / comentario"
+      ]],
+      body: a.partidas.map((p) => [
+        p.codigo,
+        p.desc,
+        p.fact,
+        p.recib,
+        fmtDif(dRPartida(p)),
+        p.realPV === "" ? "—" : p.realPV,
+        p.realBR === "" ? "—" : p.realBR,
+        p.real,
+        resultadoPartida(p),
+        notaDePartida(p)
+      ]),
+      columnStyles: {
+        2: { halign: "right" },
+        3: { halign: "right" },
+        4: { halign: "right" },
+        5: { halign: "right" },
+        6: { halign: "right" },
+        7: { halign: "right" },
+        9: { cellWidth: 150, fontSize: 7 }
+      },
+      didParseCell: (h) => {
+        if (h.section === "body" && h.row.raw[8] !== "Conforme") {
+          h.cell.styles.fillColor = COLOR_HALLAZGO;
+        }
+      }
+    });
+    y = d.lastAutoTable.finalY + 26;
+    if (y > H - 70) {
+      d.addPage();
+      y = 90;
+    }
+    d.setDrawColor(COLOR_TINTA[0], COLOR_TINTA[1], COLOR_TINTA[2]);
+    d.setFontSize(8);
+    [
+      [a.email || a.encargado || "", "Responsable"],
+      [a.verificador, "Verificador"],
+      ["", "Gerencia"]
+    ].forEach((s, i) => {
+      const x = M + i * 175;
+      d.line(x, y, x + 150, y);
+      d.text(s[0] || " ", x, y + 11);
+      d.text(s[1], x, y + 22);
+    });
+    y += 52;
+  });
+
+  const n = d.getNumberOfPages();
+  for (let i = 1; i <= n; i++) {
+    d.setPage(i);
+    d.setFontSize(8);
+    d.setTextColor(COLOR_PIE[0], COLOR_PIE[1], COLOR_PIE[2]);
+    d.text(`Página ${i} de ${n}`, W - M, H - 20, { align: "right" });
+  }
+  return d;
+}

@@ -26,6 +26,14 @@ let APP = fs.readFileSync(path.join(RAIZ, "app.js"), "utf8");
 [...APP.matchAll(/^import[^;]+;$/gm)].forEach((m) => {
   APP = APP.replace(m[0], "");
 });
+/* Módulos puros que app.js importa: se inyectan sin `export` (igual que
+   fusion.js) para que sus funciones queden en el contexto vm. */
+const sinExports = (archivo) =>
+  fs.readFileSync(path.join(RAIZ, archivo), "utf8").replace(/^export /gm, "").replace(/^export\{[^}]*\};?$/gm, "");
+const ESQUEMA = sinExports("esquema.js");
+const DEPURACION = sinExports("depuracion.js");
+const REPORTE = sinExports("reporte.js");
+const HISTORIAL = sinExports("historial.js");
 const FUSION = fs.readFileSync(path.join(RAIZ, "fusion.js"), "utf8").replace(/^export /gm, "");
 const BUSQUEDA = fs
   .readFileSync(path.join(RAIZ, "busqueda.js"), "utf8")
@@ -142,7 +150,7 @@ function montar({ borrador = null, servidor = null, respuestas = [true] } = {}) 
     ].join("\n"),
     sandbox
   );
-  vm.runInContext(FUSION + "\n" + BUSQUEDA + "\n" + STUBS, sandbox);
+  vm.runInContext(ESQUEMA + "\n" + DEPURACION + "\n" + REPORTE + "\n" + HISTORIAL + "\n" + FUSION + "\n" + BUSQUEDA + "\n" + STUBS, sandbox);
   vm.runInContext(APP, sandbox, { filename: "app.js" });
 
   vm.runInContext(

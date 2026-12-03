@@ -76,10 +76,12 @@ test("ningun archivo de informes/ se publicaria", () => {
 
 test("solo se publica el shell de la app (js/css/html/iconos/manifest)", () => {
   const subirian = loQueSeSubiria().sort();
-  const permitido = /^(app\.js|busqueda\.js|fusion\.js|pwa\.js|styles\.css|index\.html|firebase-config\.js|sw\.js|manifest\.webmanifest|icons\/[^/]+)$/;
+  const permitido = /^(app\.js|busqueda\.js|fusion\.js|esquema\.js|depuracion\.js|reporte\.js|historial\.js|pwa\.js|styles\.css|index\.html|firebase-config\.js|sw\.js|manifest\.webmanifest|icons\/[^/]+)$/;
   const raros = subirian.filter((r) => !permitido.test(r));
   assert.deepEqual(raros, [], "archivos inesperados en el deploy: " + raros.join(", "));
-  assert.ok(subirian.length >= 14 && subirian.length <= 16, "cuenta inesperada: " + subirian.length);
+  /* 14 del shell original + los módulos puros extraídos (esquema, depuracion,
+     reporte, historial) + los iconos. */
+  assert.ok(subirian.length >= 14 && subirian.length <= 20, "cuenta inesperada: " + subirian.length);
 });
 
 test("no se publican pruebas, scripts, ni configuracion del repo", () => {

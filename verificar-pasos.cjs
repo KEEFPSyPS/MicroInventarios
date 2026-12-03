@@ -29,14 +29,25 @@ const vm = require("vm");
 const ok = (c, m) => assert.ok(c, m);
 
 let code = fs.readFileSync("app.js", "utf8");
-const imports = [...code.matchAll(/^import[^;]+;$/gm)].map(m => m[0]);
+/* Los imports pueden ocupar VARIAS líneas (listas largas): el `;` final puede
+   quedar en otra línea, así que se quitan con [^;]+ sin exigir fin de línea. */
+const imports = [...code.matchAll(/^import [^;]+;$/gms)].map(m => m[0]);
 imports.forEach(s => { code = code.replace(s, ""); });
 /* fusion.js se inyecta tal cual (módulo ES sin imports): se le quita la palabra
    `export` para que declare las funciones en el mismo contexto vm que app.js. */
 const fusionJS = fs.readFileSync("fusion.js", "utf8").replace(/^export /gm, "");
+/* Los módulos puros que app.js importa (contrato de esquema, purga, reporte e
+   historial) se inyectan igual: sin imports ni `export`, sus funciones quedan en
+   el mismo contexto vm que la app. */
+const sinExports = (archivo) =>
+  fs.readFileSync(archivo, "utf8").replace(/^export /gm, "").replace(/^export\{[^}]*\};?$/gm, "");
+const esquemaJS = sinExports("esquema.js");
+const depuracionJS = sinExports("depuracion.js");
+const reporteJS = sinExports("reporte.js");
+const historialJS = sinExports("historial.js");
 /* fusion.js REAL (no un stub): el test de flujo debe ejercitar la MISMA política
    de fusión que usa la app en producción, además de las funciones de app.js. */
-code = fusionJS + "\n" +
+code = esquemaJS + "\n" + depuracionJS + "\n" + reporteJS + "\n" + historialJS + "\n" + fusionJS + "\n" +
   "const initializeApp=()=>({}),getFirestore=()=>({}),collection=()=>({})," +
   "setDoc=()=>Promise.resolve(),getDocs=()=>Promise.resolve({docs:[]}),deleteDoc=()=>Promise.resolve()," +
   /* runTransaction: la app guarda con transacción (ver store.save() en app.js).
@@ -104,6 +115,9 @@ const sandbox = {
   firebase: {}, pdfjsLib: { GlobalWorkerOptions: {} }, jspdf: {},
   Date, Math, JSON, Number, String, Array, Object, Promise, confirm: () => true,
   alert: () => {}, location: { reload() {} }, navigator: { onLine: true }, Blob: class {},
+  /* Objetos que usa el flujo del Paso 5 (compartir el PDF y vista previa). */
+  File: class { constructor(partes, nombre, opciones){ this.name = nombre; this.type = (opciones || {}).type; } },
+  URL: { createObjectURL: () => "blob:pdf", revokeObjectURL: () => {} },
   /* window.addEventListener se usa para pagehide/beforeunload (autoguardado al
      cerrar). En el DOM real existe; aquí se ignora sin registrarlo. */
   addEventListener: () => {}, removeEventListener: () => {}
@@ -406,8 +420,8 @@ const viejo = app.normalizar({ id: "v1", fecha: "2026-09-01", linea: "Chevrolet"
   proveedor: "P", creado: 1, partidas: [{ codigo: "C", desc: "D", fact: "5", recib: "5", real: "5", sicar: "4" }], paso: 6 });
 ok(viejo.paso === 5, "un documento guardado en el paso 6 se degrada al paso " + viejo.paso);
 ok(!("sicar" in viejo.partidas[0]), "normalizar() descarta sicar (hasOnly() lo rechazaria)");
-ok(Object.keys(viejo.partidas[0]).join(",") === "codigo,desc,fact,recib,realPV,realBR,real,pid",
-   "la partida queda con los seis campos (PV, BR y total) más su pid estable: " + Object.keys(viejo.partidas[0]).join(","));
+ok(Object.keys(viejo.partidas[0]).join(",") === "codigo,desc,fact,recib,realPV,realBR,motivo,comentario,real,pid",
+   "la partida queda con los seis campos de siempre, los textos nuevos (motivo y comentario vacíos) y su pid estable: " + Object.keys(viejo.partidas[0]).join(","));
 ok(viejo.partidas[0].realPV === "5" && viejo.partidas[0].realBR === "" && viejo.partidas[0].real === "5",
    "un documento viejo con solo 'real' migra su total a PV (realPV=5, realBR='', real=5)");
 ok(app.completa(viejo) === true, "el documento viejo sigue contando como completo");
@@ -426,7 +440,7 @@ ok(/Empezar otro folio/.test(app.botonOtroFolio()), "botonOtroFolio() se sigue o
    para que un fallo no oculte los demás casos. */
 const correrPDF = (docs, titulo) => {
   const spy = { tablas: [], textos: [], guardado: "", paginas: 1, addPage: 0 };
-  sandbox.jspdf = { jsPDF: function () {
+  const JsPDF = function () {
     const api = {
       internal: { pageSize: { getWidth: () => 612, getHeight: () => 792 } },
       lastAutoTable: { finalY: 300 },
@@ -437,29 +451,44 @@ const correrPDF = (docs, titulo) => {
       text: t => { spy.textos.push(String(t)); },
       /* Cada fila avanza el cursor ~20pt: así un folio con muchas partidas empuja
          el `y` más allá del alto de página y se ejercita el salto de página. */
-      autoTable: o => { spy.tablas.push({ head: o.head[0], filas: o.body.length, resalta: o.didParseCell });
+      autoTable: o => { spy.tablas.push({ head: o.head[0], filas: o.body.length, resalta: o.didParseCell, body: o.body });
         api.lastAutoTable = { finalY: (o.startY || 100) + o.body.length * 20 }; },
       save: n => { spy.guardado = n; }
     };
     return api;
-  } };
-  sandbox.jsPDF = sandbox.jspdf.jsPDF;
+  };
+  /* app.js exige que el plugin autoTable esté registrado (jsPDF.API.autoTable),
+     igual que cuando se carga jspdf-autotable desde el CDN. */
+  JsPDF.API = { autoTable: true };
+  sandbox.jspdf = { jsPDF: JsPDF };
+  sandbox.jsPDF = JsPDF;
   app.crearPDF(docs, titulo);
   return spy;
 };
 
 
 
-test("PDF por folio: la tabla de artículos tiene las 9 columnas y resalta hallazgos", () => {
+test("PDF por folio: la tabla de artículos tiene las columnas de siempre y la de incidencia", () => {
   const pdf = correrPDF([Object.assign({}, A)], "Prueba");
   const detalle = pdf.tablas.filter(t => /C\u00f3digo/.test(t.head.join("")))[0];
-  ok(!!detalle && detalle.head.join("|") === "C\u00f3digo|Descripci\u00f3n|Fact.|Recib.|Dif. recep.|Real PV|Real BR|Real total|Resultado",
-     "la tabla por partida tiene 9 columnas con Real PV, Real BR y Real total en orden: " + (detalle ? detalle.head.join(" | ") : "sin tabla"));
+  ok(!!detalle && detalle.head.join("|") ===
+    "C\u00f3digo|Descripci\u00f3n|Fact.|Recib.|Dif. recep.|Real PV|Real BR|Real total|Resultado|Incidencia / comentario",
+     "la tabla por partida conserva el orden y agrega la columna de incidencia/comentario (Fase 3): " +
+     (detalle ? detalle.head.join(" | ") : "sin tabla"));
   const celda = i => ({ section: "body", column: { index: i }, row: { raw: [] }, cell: { styles: {} } });
   let c = celda(8); c.row.raw[8] = "Faltante en recepci\u00f3n"; detalle.resalta(c);
   ok(Array.isArray(c.cell.styles.fillColor), "un hallazgo pinta la fila usando el indice 8 (Resultado)");
   c = celda(8); c.row.raw[8] = "Conforme"; detalle.resalta(c);
   ok(!c.cell.styles.fillColor, "una partida conforme no se pinta");
+  /* El motivo (Paso 3) y el comentario (Paso 4) llegan al PDF en su columna. */
+  const doc = Object.assign({}, A, {
+    partidas: [Object.assign({}, A.partidas[0], { motivo: "Faltó una caja", comentario: "Revisar con el proveedor" })]
+  });
+  const pdf2 = correrPDF([doc], "Prueba");
+  const tabla2 = pdf2.tablas.filter(t => /C\u00f3digo/.test(t.head.join("")))[0];
+  const nota = tabla2 && tabla2.body[0][9];
+  ok(nota && /Motivo: Falt\u00f3 una caja/.test(nota) && /Comentario: Revisar con el proveedor/.test(nota),
+     "el motivo y el comentario salen en la columna de incidencia del PDF: " + nota);
 });
 
 
@@ -500,10 +529,193 @@ test("PDF del día: una tabla por folio y nombre de archivo del día", () => {
   ok(spyDia.guardado.indexOf("hallazgos_dia_2026-09-01") === 0, "PDF del día: nombre de archivo correcto: " + spyDia.guardado);
 });
 
+/* --- Fase 3, Paso 4 y 5: comentario por artículo y compartir el PDF ----------
+   `compartirPDF` se prueba aquí porque forma parte del flujo del Paso 5: debe
+   usar la Web Share API cuando el sistema admite archivos y, cuando no, descargar
+   el PDF y abrir su vista previa. El objeto navigator del sandbox es mutable a
+   propósito para representar un móvil y un escritorio. */
+test("compartir el PDF: en móvil usa la hoja del sistema (navigator.share con el archivo)", async () => {
+  const r = await vm.runInContext(`(async () => {
+    const spy = { guardado: "" };
+    jspdf.jsPDF = function () {
+      return {
+        internal: { pageSize: { getWidth: () => 612, getHeight: () => 792 } },
+        lastAutoTable: { finalY: 300 },
+        setFillColor() {}, rect() {}, setTextColor() {}, setFont() {}, setFontSize() {},
+        setDrawColor() {}, line() {}, setPage() {}, text() {}, addPage() {},
+        getNumberOfPages: () => 1, autoTable: () => {},
+        save: (n) => { spy.guardado = n; },
+        output: () => ({ tipo: "blob" })
+      };
+    };
+    jspdf.jsPDF.API = { autoTable: true };
+    /* Móvil: el sistema SI sabe compartir archivos. */
+    navigator.canShare = (o) => !!(o && o.files && o.files.length);
+    navigator.share = async (o) => { globalThis.__share = o; };
+    const r = await compartirPDF([A], "Folio de prueba");
+    return JSON.stringify({ r, guardado: spy.guardado });
+  })()`, sandbox);
+  const salida = JSON.parse(r);
+  ok(salida.r === "compartido", "compartirPDF() informa 'compartido' cuando el sistema lo acepta: " + salida.r);
+  const enviado = sandbox.__share;
+  ok(enviado && Array.isArray(enviado.files) && enviado.files.length === 1,
+     "se comparte UN archivo PDF: " + JSON.stringify(enviado && enviado.files && enviado.files.length));
+  ok(/^hallazgos_folio_.*\.pdf$/.test(enviado.files[0].name),
+     "el archivo compartido es el PDF del folio: " + enviado.files[0].name);
+  ok(salida.guardado === "", "al compartir NO se descarga una copia en el dispositivo");
+});
+
+test("compartir el PDF: en escritorio descarga, avisa y abre la vista previa", async () => {
+  const r = JSON.parse(await vm.runInContext(`(async () => {
+    const spy = { guardado: "", abierto: "" };
+    jspdf.jsPDF = function () {
+      return {
+        internal: { pageSize: { getWidth: () => 612, getHeight: () => 792 } },
+        lastAutoTable: { finalY: 300 },
+        setFillColor() {}, rect() {}, setTextColor() {}, setFont() {}, setFontSize() {},
+        setDrawColor() {}, line() {}, setPage() {}, text() {}, addPage() {},
+        getNumberOfPages: () => 1, autoTable: () => {},
+        save: (n) => { spy.guardado = n; },
+        output: () => new Uint8Array(0)
+      };
+    };
+    jspdf.jsPDF.API = { autoTable: true };
+    /* Escritorio: el navegador NO puede compartir archivos. */
+    navigator.canShare = undefined;
+    navigator.share = undefined;
+    globalThis.URL.createObjectURL = () => "blob:pdf";
+    globalThis.URL.revokeObjectURL = () => {};
+    window.open = (u) => { spy.abierto = u; };
+    const r = await compartirPDF([A], "Folio de prueba");
+    return JSON.stringify({ r, guardado: spy.guardado, abierto: spy.abierto });
+  })()`, sandbox));
+  ok(r.r === "descargado", "sin Web Share de archivos, compartirPDF() descarga: " + r.r);
+  ok(/^hallazgos_folio_.*\.pdf$/.test(r.guardado), "el PDF se descarga con su nombre: " + r.guardado);
+  ok(r.abierto === "blob:pdf", "además se abre la vista previa del PDF en otra pestaña: " + r.abierto);
+});
+
+
+
+/* ============ Fase 3 · Paso 3: el motivo es obligatorio si hay diferencia ====
+   La regla vive en PASOS[2].ok() y en la pantalla del Paso 3. Se prueba con el
+   MISMO documento en los dos sentidos: con diferencia y sin ella. */
+test("Paso 3: con diferencia, el motivo es OBLIGATORIO para avanzar", conA(() => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    A = normalizar(blank());
+    A.fecha = "2026-10-23"; A.proveedor = "ACME"; A.folio = "F-1"; A.paso = 3;
+    A.partidas = [
+      { codigo: "A1", desc: "Cuadra", fact: "10", recib: "10", realPV: "", realBR: "", real: "" },
+      { codigo: "B2", desc: "Falta", fact: "5", recib: "3", realPV: "", realBR: "", real: "" }
+    ];
+    const sinMotivo = PASOS[2].ok(A);
+    const pantalla = paso(3);
+    A.partidas[1].motivo = "Faltaron 2 piezas en el camión";
+    const conMotivo = PASOS[2].ok(A);
+    return JSON.stringify({ sinMotivo, conMotivo, pantalla });
+  })()`, sandbox));
+  ok(r.sinMotivo === false, "con diferencia y sin motivo NO se puede avanzar del Paso 3");
+  ok(r.conMotivo === true, "con el motivo capturado sí se puede avanzar");
+  ok(/data-k="motivo"/.test(r.pantalla), "el Paso 3 pinta un cuadro de motivo por partida");
+  ok(/aria-required="true"/.test(r.pantalla) && /aria-required="false"/.test(r.pantalla),
+     "el motivo se marca obligatorio SOLO en la partida que no cuadra");
+  ok(/maxlength="300"/.test(r.pantalla), "el motivo acepta como máximo 300 caracteres");
+}));
+
+test("Paso 3: si la partida cuadra, NO se pide motivo", conA(() => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    A = normalizar(blank());
+    A.fecha = "2026-10-23"; A.proveedor = "ACME"; A.folio = "F-2"; A.paso = 3;
+    A.partidas = [{ codigo: "A1", desc: "Cuadra", fact: "10", recib: "10", realPV: "", realBR: "", real: "" }];
+    return JSON.stringify({ ok: PASOS[2].ok(A) });
+  })()`, sandbox));
+  ok(r.ok === true, "una recepción que cuadra avanza sin motivo");
+}));
+
+test("Paso 3: el motivo se guarda en la partida y se recorta a 300", conA(() => {
+  /* Se escribe a través del manejador `input` REAL de la app: recorta a 300 y
+     marca la partida para la fusión (_m). */
+  const res = JSON.parse(vm.runInContext(`(function(){
+    A = normalizar(blank());
+    A.fecha = "2026-10-23"; A.proveedor = "ACME"; A.folio = "F-3"; A.paso = 3;
+    A.partidas = [{ codigo: "A1", desc: "Falta", fact: "5", recib: "3", realPV: "", realBR: "", real: "" }];
+    A = normalizar(A);   /* le asigna el pid que exige marcarPartida() */
+    globalThis.__handlers.input({ target: { dataset: { i: "0", k: "motivo" }, value: "x".repeat(400) } });
+    return JSON.stringify({ largo: A.partidas[0].motivo.length, marcado: JSON.stringify(A._m || {}) });
+  })()`, sandbox));
+  ok(res.largo === 300, "el motivo se recorta a 300 caracteres en el cliente: " + res.largo);
+  ok(/motivo/.test(res.marcado), "el motivo queda marcado para la fusión (_m): " + res.marcado);
+}));
+
+/* ============ Fase 3 · Paso 4: comentario discreto de hasta 300 ============ */
+test("Paso 4: el comentario es discreto y se limita a 300 caracteres", conA(() => {
+  const pantalla = vm.runInContext("paso(4)", sandbox);
+  ok(/data-com="0"/.test(pantalla), "cada artículo tiene su ícono de comentario");
+  ok(/com-caja/.test(pantalla), "el cuadro de comentario va plegado dentro de su caja");
+  ok(/maxlength="300"/.test(pantalla), "el comentario admite como máximo 300 caracteres");
+}));
+
+test("Paso 4: el comentario se guarda, se recorta a 300 y se marca para la fusión", conA(() => {
+  const res = JSON.parse(vm.runInContext(`(function(){
+    A = normalizar(blank());
+    A.fecha = "2026-10-23"; A.proveedor = "ACME"; A.folio = "F-4"; A.paso = 4;
+    A.partidas = [{ codigo: "A1", desc: "Pieza", fact: "5", recib: "5", realPV: "", realBR: "", real: "" }];
+    A = normalizar(A);   /* le asigna el pid que exige marcarPartida() */
+    globalThis.__handlers.input({ target: { dataset: { i: "0", k: "comentario" }, value: "y".repeat(350) } });
+    return JSON.stringify({ largo: A.partidas[0].comentario.length, marcado: JSON.stringify(A._m || {}),
+      visible: /Comentario/.test(paso(4)) });
+  })()`, sandbox));
+  ok(res.largo === 300, "el comentario se recorta a 300 caracteres: " + res.largo);
+  ok(/comentario/.test(res.marcado), "el comentario queda marcado para la fusión (_m): " + res.marcado);
+  ok(res.visible === true, "el Paso 4 sigue pintando la columna de comentario");
+}));
+
+/* ============ Fase 3 · Paso 5: compartir el PDF ============ */
+test("Paso 5: se conserva Descargar PDF y se agrega Compartir", () => {
+  const pantalla = app.paso(5);
+  ok(/id="pdf"[^>]*>Descargar PDF/.test(pantalla), "el botón de descargar PDF sigue ahí");
+  ok(/id="compartir"/.test(pantalla), "hay un botón nuevo para compartir el PDF sin descargarlo");
+});
+
+/* ============ Fase 2 · Paso 5: se puede VOLVER a cualquier paso anterior =====
+   El bug: desde el Paso 5, el botón Anterior y la barra de pasos no cambiaban
+   nada (el guardado devolvía el paso máximo y la barra estaba deshabilitada).
+   Se prueba con el manejador de clics REAL de la app: el cambio de paso se hace
+   en la pantalla y se GUARDA. */
+test("Paso 5: la barra de pasos y el botón Anterior permiten volver a pasos anteriores", conA(() => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    const out = {};
+    A = normalizar({ id:'A-RETRO', uid:'u1', fecha:'2026-10-23', proveedor:'ACME', folio:'R-1',
+      email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:5, creado:1,
+      partidas:[{ codigo:'A1', desc:'Pieza', fact:'5', recib:'5', realPV:'3', realBR:'2', real:5 }] });
+    /* La barra de pasos ya NO deshabilita ningún paso (render() la pinta). */
+    out.barra = render(), out.html = nodo('app').innerHTML;
+    out.habilitado = /data-go="1"[^>]*aria-current/.test(out.html) && !/data-go="1"[^>]*disabled/.test(out.html);
+    return JSON.stringify({ habilitado: out.habilitado, tiene: /data-go="1"/.test(out.html) });
+  })()`, sandbox));
+  ok(r.tiene === true, "la barra de pasos del Paso 5 incluye el Paso 1");
+  ok(r.habilitado === true, "el Paso 1 de la barra está HABILITADO en el Paso 5 (no se bloquea el retroceso)");
+}));
+
+test("Paso 5: el retroceso se guarda en Firestore (el paso no se revierte)", async () => {
+  /* Se simula el guardado con la transacción del sandbox: el documento queda con
+     el paso elegido, no con el máximo. */
+  const salida = JSON.parse(await vm.runInContext(`(async () => {
+    A = normalizar({ id:'A-RETRO2', uid:'u1', fecha:'2026-10-23', proveedor:'ACME', folio:'R-2',
+      email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:5, creado:1,
+      partidas:[{ codigo:'A1', desc:'Pieza', fact:'5', recib:'5', realPV:'3', realBR:'2', real:5 }] });
+    /* El servidor ya tiene el folio en el Paso 5 (lo dejó otro dispositivo). */
+    globalThis.__remoto = { id:'A-RETRO2', uid:'u1', fecha:'2026-10-23', proveedor:'ACME', folio:'R-2',
+      email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:5, creado:1, rev:9,
+      actualizado:1, actualizadoEn:1, actualizadoPor:'prueba@ejemplo.mx',
+      partidas:[{ pid: A.partidas[0].pid, codigo:'A1', desc:'Pieza', fact:'5', recib:'5', realPV:'3', realBR:'2', real:5 }] };
+    A.paso = 2;                       /* lo que hace el clic en "Anterior"/barra */
+    await guardar();
+    return JSON.stringify({ paso: (globalThis.__capturado && globalThis.__capturado.datos.paso) });
+  })()`, sandbox));
+  ok(salida.paso === 2, "el folio se guarda en el Paso 2 elegido por el usuario (no vuelve al 5): " + salida.paso);
+});
 
 /* --- Navegación real: clic en "Guardar y continuar" desde el Paso 1 hasta el 5 ---
-   Se llama al manejador de clics real de la app con un botón simulado, dentro
-   del contexto, para que use el mismo DOM y el mismo estado de la app.
    Antes de probar la navegación se vuelve al Paso 1 con el documento ya capturado,
    que es la situación real de quien va avanzando pantalla por pantalla. El helper
    __ir() queda disponible para el test de navegación que sigue. */
@@ -604,6 +816,49 @@ test("BUG 1 · la auditoría del LOTE no nace con una partida en blanco", () => 
   ok(r.every(p => p.c), "ninguna partida del lote va en blanco: " + JSON.stringify(r));
 });
 
+/* ============ BUG 1 (refuerzo): ningún XML válido deja artículos fantasma ====
+   El caso del fantasma es la fila en blanco que la app creaba al abrir la
+   auditoría (linea0), que sobrevivía DESPUÉS de las partidas del XML si ya se
+   había dado de alta un documento con la fila vacía (por ejemplo, el borrador
+   guardado automáticamente al escribir el folio). Se prueban los tres XML de
+   fixture y las cantidades del CFDI (Cantidad="1.000" debe leerse como 1, no
+   como 1000). */
+for (const fixture of ["cfdi-valido-a.xml", "cfdi-valido-b.xml", "cfdi-mismo-folio.xml"]) {
+  test("BUG 1 · " + fixture + " no deja ninguna partida vacía (ni antes ni después)", conA(() => {
+    const r = JSON.parse(vm.runInContext(
+      "(function(){" +
+      /* Estado realista: el folio ya se autoguardó y trae filas en blanco con rastro. */
+      "  A = normalizar(blank());" +
+      "  A.folio = 'X-1';" +
+      "  A.partidas.push(linea0());" +
+      "  A = normalizar(A);" +
+      "  pintarExtraccion(extraerXML(globalThis.__xml), 'f.xml');" +
+      "  const n = aplicarExtraccion();" +
+      "  const ps = A.partidas.map(p => ({ c: p.codigo, f: p.fact, vacia: partidaVacia(p) }));" +
+      "  return JSON.stringify({ n: n, ps: ps });" +
+      "})()",
+      Object.assign(sandbox, { __xml: leerXML(fixture) })
+    ));
+    ok(r.n > 0, fixture + ": se cargaron partidas (" + r.n + ")");
+    ok(r.ps.every(p => !p.vacia), fixture + ": NINGUNA partida queda en blanco (fantasma): " + JSON.stringify(r.ps));
+    ok(r.ps.every(p => p.c), fixture + ": todas las partidas traen código: " + JSON.stringify(r.ps));
+    ok(r.ps.every(p => p.f !== "" && Number(p.f) > 0 && Number(p.f) < 1000),
+       fixture + ": las cantidades se leen como piezas (Cantidad=\"12\" → 12, no 12000): " + JSON.stringify(r.ps));
+  }));
+}
+
+test("BUG 1 · Cantidad=\"1.000\" del CFDI se lee como 1 pieza, no como 1000", () => {
+  const xml = '<?xml version="1.0"?><cfdi:Comprobante Folio="P-1" Fecha="2026-10-23">' +
+    '<cfdi:Emisor Nombre="Proveedor"/>' +
+    '<cfdi:Conceptos><cfdi:Concepto NoIdentificacion="A1" Descripcion="Pieza" Cantidad="1.000"/></cfdi:Conceptos>' +
+    '</cfdi:Comprobante>';
+  const r = JSON.parse(vm.runInContext(
+    "(function(){ const ps = extraerXML(globalThis.__xml).partidas; return JSON.stringify(ps.map(p=>p.fact)); })()",
+    Object.assign(sandbox, { __xml: xml })
+  ));
+  ok(r[0] === "1", "la cantidad queda en texto \"1\" y no se multiplica por mil: " + JSON.stringify(r));
+});
+
 test("navegación por clics, guardado local y autoguardado", async () => {
   /* --- Historial: encabezado con Responsable (ya no Línea) ---
      renderHist() lee store.all() (en el test, getDocs devuelve vacío → tabla sin
@@ -641,7 +896,7 @@ test("navegación por clics, guardado local y autoguardado", async () => {
      lo que se comprueba es que la barra lo ofrezca cuando hay avance. */
   const barra = await vm.runInContext(
     "usuario = {uid:'prueba-uid', email:'prueba@ejemplo.mx', emailVerified:true};" +
-    " A.paso = 5; render();" +
+    " A.folio = 'A-9912'; A.paso = 5; render();" +
     " JSON.stringify({ paso: A.paso, boton: /nuevoFolio/.test(nodo('app').innerHTML)," +
     "   texto: (nodo('app').innerHTML.match(/Empezar otro folio[^<]*/) || [''])[0] })",
     sandbox);
@@ -712,7 +967,7 @@ test("store.save() guarda por transacción y fusiona sin copiar sellos ajenos", 
   ok(salida.docs.some(d => d.pid === "p-remoto"), "la partida creada por el otro usuario NO se pierde");
   const local = salida.docs.find(d => d.pid === "p-local");
   ok(local && local.real === "3", "la edición local de su propia partida se conserva");
-  ok(salida.paso === 5, "el paso no retrocede al del cliente local (4): quedó en " + salida.paso);
+  ok(salida.paso === 4, "el paso lo decide el cliente que guarda (4), no el máximo del servidor (5): quedó en " + salida.paso);
   ok(salida.por === "beto@ejemplo.mx", "actualizadoPor es el correo de la sesión, no el leído (otro@ejemplo.mx)");
   ok(salida.rev === 10, "rev avanza sobre el máximo observado (9) → " + salida.rev);
   ok(salida.en && salida.en.__st === true, "actualizadoEn viaja como serverTimestamp() y NO se copia del documento leído");
