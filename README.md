@@ -259,9 +259,22 @@ dos builds con idéntico contenido pero distinto commit no colisionan.
 ## Pruebas de reglas de Firestore (emulador)
 
 `tests/firestore.rules.test.cjs` verifica `firestore.rules` contra el **emulador local**
-de Firestore: casos permitidos (dueño crea/lee/actualiza/borra, gerencia borra) y denegados
-(sin auth, correo sin verificar, cuenta deshabilitada, uid/email/id suplantados, esquema
-inválido, no-dueño, colección no declarada).
+de Firestore. La plataforma tiene **un único usuario autorizado**
+(`refaccionariahepa@gmail.com`), así que las pruebas cubren:
+
+- **permitidos** para ese correo: leer, crear, actualizar y **borrar cualquier folio**,
+  incluidos los registros históricos creados por cuentas anteriores
+  (`c.moralesm1997@gmail.com`) o por cualquier otra cuenta;
+- **denegados** para todo lo demás: sin sesión, correo sin verificar, cuenta
+  deshabilitada, **cualquier otro correo verificado** (la cuenta antigua y una cuenta
+  genérica) en lectura, creación, actualización, borrado y en la subcolección
+  `historial`; además uid/email/id suplantados, esquema inválido y colección no
+  declarada.
+
+`tests/simultaneo.test.cjs` mantiene intacta la cobertura de **fusión concurrente**
+(`fusion.js` + `runTransaction` + `onSnapshot`) usando dos **dispositivos de la misma
+cuenta autorizada** (mismo correo, `uid` distinto por sesión), que es el escenario real
+de la operación.
 
 **Requisitos:** **JDK 21 o superior** en el PATH (firebase-tools ≥15 rechaza versiones
 anteriores a 21: «firebase-tools no longer supports Java version before 21»).
@@ -420,13 +433,29 @@ no un merge campo a campo simultáneo, y está cubierta por
 - Colección única `auditorias`; cada documento es una auditoría completa (cabecera +
   `partidas`), más la subcolección de solo lectura/creación
   `auditorias/{id}/historial` con el rastro de cambios.
-- Escritura con `runTransaction` + fusión por partida (`fusion.js`): dos usuarios nunca
-  se pisan. El cliente **normaliza** el objeto al esquema (`esquema.js`) antes de
-  guardar para que las reglas lo acepten.
-- Reglas: leer = cualquier usuario verificado; crear = el propio autor; editar =
-  cualquier usuario activo sin tocar la identidad y firmando el cambio; borrar = dueño,
-  gerencia o **purga de un folio vencido (> 7 días tras el Paso 5)**. Ver
-  `firestore.rules` (con referencias a ISO 27001, OWASP ASVS, NIST).
+- Escritura con `runTransaction` + fusión por partida (`fusion.js`): dos dispositivos de
+  la misma cuenta nunca se pisan. El cliente **normaliza** el objeto al esquema
+  (`esquema.js`) antes de guardar para que las reglas lo acepten.
+- **Usuario único autorizado:** toda la plataforma está habilitada solo para
+  `refaccionariahepa@gmail.com`. `activo()` en `firestore.rules` exige ese correo (además
+  de sesión, correo verificado y cuenta no deshabilitada), así que **cualquier otra
+  cuenta de Firebase Auth queda denegada** para leer, crear, actualizar y eliminar en
+  `auditorias` y en `auditorias/{id}/historial`. `app.js` comprueba lo mismo al iniciar
+  sesión (`CORREO_AUTORIZADO`) y muestra un aviso de «Acceso restringido» con botón para
+  cerrar sesión, sin intentar operaciones que el servidor rechazaría.
+- Reglas: leer = el usuario autorizado; crear = el propio autor; editar = el usuario
+  autorizado sin tocar la identidad y firmando el cambio; **borrar = el usuario
+  autorizado, sin importar qué cuenta creó el folio** (permite limpiar los registros
+  históricos de cuentas anteriores). Ver `firestore.rules` (con referencias a ISO 27001,
+  OWASP ASVS, NIST).
+
+> **Despliegue del usuario único.** El correo vive escrito en dos sitios porque las reglas
+> no pueden importar JavaScript: `firestore.rules` (`esUsuarioAutorizado()`) y
+> `app.js` (`CORREO_AUTORIZADO`). Una prueba (`tests/esquema.test.cjs`) falla si se
+> separan. En **Firebase Console → Authentication → Users** deshabilita o **elimina las
+> cuentas antiguas** (como `c.moralesm1997@gmail.com`) si ya no se desean: estas reglas ya
+> las deniegan, pero dejarlas deshabilitadas impide que alguien siquiera inicie sesión con
+> ellas.
 
 ## Integridad de los CDN (SRI)
 

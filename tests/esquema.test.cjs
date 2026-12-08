@@ -574,7 +574,45 @@ test("firestore.rules usa el MISMO criterio de purga que depuracion.js", async (
     "el criterio de finalización (paso 5) debe coincidir");
   assert.match(reglas, /'finalizadoEn' in d/, "finalizadoEn debe ser la referencia cuando existe");
   assert.match(reglas, /: d\.creado/, "los folios atrasados se miden por `creado`");
-  assert.match(reglas, /allow delete: if activo\(\) && \(esPropietario\(\) \|\| esDeLaLista\(\) \|\| folioVencido\(\)\)/,
-    "el borrado de un folio vencido debe permitirse a cualquier usuario activo");
+  /* ACTUALIZADO (usuario único): el borrado ya NO distingue autor ni lista de
+     gerencia. El usuario autorizado (refaccionariahepa@gmail.com) puede borrar
+     CUALQUIER folio, y `activo()` ya exige ese correo, así que la regla es
+     simplemente `if activo()`. */
+  assert.match(reglas, /allow delete: if activo\(\);/,
+    "el usuario autorizado debe poder borrar cualquier folio");
+  assert.ok(!/esDeLaLista/.test(reglas), "la lista de gerencia ya no debe existir en las reglas");
+  /* El correo antiguo puede mencionarse en los COMENTARIOS (explican por qué se
+     retiró y qué se debe limpiar en Firebase Console), pero NO en una regla: se
+     comprueba sobre el texto sin comentarios. */
+  const sinComentarios = REGLAS.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+  assert.ok(!/c\.moralesm1997@gmail\.com/.test(sinComentarios),
+    "la cuenta antigua no debe aparecer en ninguna regla activa");
+  assert.ok(!/moralesm1997/.test(sinComentarios),
+    "ninguna variante de la cuenta antigua debe quedar autorizada en las reglas");
+});
+
+test("el correo autorizado coincide en firestore.rules y app.js (usuario único)", async () => {
+  /* Las reglas no pueden importar JavaScript: el correo vive escrito en los dos
+     archivos y esta prueba impide que se separen (si uno cambia sin el otro, la
+     interfaz avisaría de un acceso que el servidor permite, o al contrario). */
+  const reglas = REGLAS.replace(/\s+/g, " ");
+  const correoReglas = (reglas.match(/request\.auth\.token\.email == '([^']+)'/) || [])[1];
+  assert.ok(correoReglas, "firestore.rules debe declarar el correo autorizado en esUsuarioAutorizado()");
+
+  const app = fs.readFileSync(path.join(RAIZ, "app.js"), "utf8");
+  const correoApp = (app.match(/const CORREO_AUTORIZADO = "([^"]+)"/) || [])[1];
+  assert.ok(correoApp, "app.js debe declarar CORREO_AUTORIZADO");
+
+  assert.equal(correoReglas, correoApp,
+    "el correo autorizado debe ser el MISMO en firestore.rules y app.js: " + correoReglas + " ≠ " + correoApp);
+  assert.equal(correoReglas, "refaccionariahepa@gmail.com", "el único usuario habilitado es refaccionariahepa@gmail.com");
+
+  /* El correo se exige DENTRO de activo(), que es la puerta de read/create/update
+     y del borrado: así ninguna operación se libra de la comprobación. */
+  assert.match(reglas, /function activo\(\) \{ return correoVerificado\(\) && esUsuarioAutorizado\(\)/,
+    "activo() debe exigir el correo autorizado");
+  /* El historial usa activo() en read y create, y su update/delete queda cerrado. */
+  assert.match(reglas, /allow update, delete: if false;/,
+    "el historial no se puede modificar ni borrar");
 });
 

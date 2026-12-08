@@ -10,21 +10,47 @@ rules_version = '2';
      · NIST SP 800-53 AC-3 / AC-6 (acceso y mínimo privilegio)
      · COSO / ISA 315 para trazabilidad de evidencia de auditoría (no repudio)
 
-   Modelo: DENEGAR TODO por defecto. Solo un usuario autenticado con correo
-   verificado puede leer las auditorías. CREAR sigue siendo solo para el propio
-   autor. ACTUALIZAR lo puede hacer cualquier usuario activo (trabajo simultáneo
-   en un mismo folio), pero SIN poder suplantar la identidad: uid, email del
-   creador e id son INMUTABLES, y todo update ajeno debe declarar quién lo hizo
-   (actualizadoPor == correo del token) y cuándo (actualizadoEn == request.time).
-   El dueño puede actualizar sin declarar actualizadoPor (app antigua en caché),
-   pero si lo envía debe ser su propio correo. BORRAR sigue reservado al dueño o
-   a la lista de gerencia (no repudio de la evidencia).
+   Modelo: DENEGAR TODO por defecto. Hay UN ÚNICO usuario autorizado en toda la
+   plataforma (refaccionariahepa@gmail.com): cualquier otra cuenta de Firebase
+   Auth —aunque tenga el correo verificado— queda denegada para leer, crear,
+   actualizar y eliminar. CREAR sigue siendo solo para el propio autor.
+   ACTUALIZAR lo puede hacer el usuario autorizado (trabajo simultáneo en un
+   mismo folio, incluso entre dispositivos), pero SIN poder suplantar la
+   identidad: uid, email del creador e id son INMUTABLES, y todo update ajeno
+   debe declarar quién lo hizo (actualizadoPor == correo del token) y cuándo
+   (actualizadoEn == request.time). El dueño puede actualizar sin declarar
+   actualizadoPor (app antigua en caché), pero si lo envía debe ser su propio
+   correo. BORRAR: el usuario autorizado puede borrar CUALQUIER folio, sin
+   importar qué cuenta lo creó (hay registros históricos de cuentas anteriores
+   que deben poder eliminarse); la purga automática de folios vencidos se
+   conserva por la misma razón.
    ============================================================================ */
 
 service cloud.firestore {
   match /databases/{database}/documents {
 
     /* ---------- Funciones auxiliares ---------- */
+
+    /* EL ÚNICO USUARIO AUTORIZADO DE TODA LA PLATAFORMA.
+       Se declara aquí, en un solo lugar, porque las reglas no pueden importar
+       JavaScript: `app.js:CORREO_AUTORIZADO` debe coincidir con este valor (hay
+       una prueba en tests/esquema.test.cjs que lo contrasta, y las pruebas del
+       emulador usan el mismo correo).
+
+       POR QUÉ UN USUARIO ÚNICO: la operación real la lleva una sola persona. Con
+       varias cuentas activas había que mantener una lista de gerencia para
+       borrar registros ajenos y, aun así, una cuenta antigua (p. ej.
+       c.moralesm1997@gmail.com) seguía teniendo acceso de lectura y escritura
+       sobre toda la colección. Restringir por correo deja el mínimo privilegio
+       real (NIST SP 800-53 AC-6) y elimina la lista de excepciones.
+
+       IMPORTANTE (Firebase Console → Authentication → Users): deshabilita o
+       elimina cualquier cuenta antigua que ya no se use. Estas reglas ya la
+       deniegan, pero dejarla deshabilitada evita que alguien siquiera pueda
+       iniciar sesión con ella. */
+    function esUsuarioAutorizado() {
+      return request.auth.token.email == 'refaccionariahepa@gmail.com';
+    }
 
     /* Correo verificado. Se exige para LEER y ESCRIBIR datos de negocio. Las
        cuentas creadas a mano en la consola nacen sin verificar, así que hay que
@@ -34,26 +60,25 @@ service cloud.firestore {
           && request.auth.token.email_verified == true;
     }
 
-    /* Bloqueo de cuentas deshabilitadas desde la consola (token.custom = "disabled"). */
+    /* Cuenta ACTIVA y AUTORIZADA. Es la única puerta de entrada a los datos:
+         1) sesión iniciada (request.auth != null),
+         2) correo verificado,
+         3) cuenta no deshabilitada desde la consola (token.custom = "disabled"),
+         4) correo == refaccionariahepa@gmail.com (usuario único).
+       Cualquier otro correo de Firebase Auth queda denegado para TODAS las
+       operaciones (read, create, update, delete) en `auditorias` y en
+       `auditorias/{id}/historial`. */
     function activo() {
       return correoVerificado()
+          && esUsuarioAutorizado()
           && (!('custom' in request.auth.token) || request.auth.token.custom != 'disabled');
     }
 
-    /* Lista de correos con permiso de borrado sobre registros ajenos (gerencia).
-       Se compara contra un correo no vacío: una cadena vacía nunca debe autorizar. */
-    function esDeLaLista() {
-      return request.auth.token.email != null
-          && request.auth.token.email != ''
-          && request.auth.token.email in [
-        'c.moralesm1997@gmail.com'
-      ];
-    }
-
-    /* El documento pertenece a quien lo creó. Nunca se confía en el cliente. */
-    function esPropietario() {
-      return resource.data.uid == request.auth.uid;
-    }
+    /* El documento pertenece a quien lo creó. Nunca se confía en el cliente.
+       `resource` solo existe DENTRO de un `match` sobre un documento, así que esta
+       función se define ahí (no aquí arriba): definida en el ámbito del servicio,
+       la lectura de `resource.data.uid` es un error de evaluación al borrar o
+       actualizar. Se declara más abajo, en `match /auditorias/{auditoriaId}`. */
 
     /* ---------- Validación de esquema de una auditoría ---------- */
 
@@ -187,23 +212,6 @@ service cloud.firestore {
           && resource.data.creado == request.resource.data.creado;
     }
 
-    /* El dueño puede ACTUALIZAR sin declarar actualizadoPor (compatibilidad con
-       la app antigua en caché que no envía ese campo). Si lo envía, se valida
-       como el de cualquiera: debe ser su propio correo (ver autorDelCambioValido). */
-
-    /* Reglas de quién firma el cambio:
-       · Si `actualizadoPor` ESTÁ PRESENTE, debe ser SIEMPRE igual al correo del
-         token. Vale también para el dueño: nadie puede firmar un cambio a nombre
-         de otro (anti-suplantación / no repudio).
-       · Si es un update AJENO (no es el dueño), el campo es OBLIGATORIO.
-       · El dueño queda exento de ENVIARLO (compatibilidad con la app antigua en
-         caché), pero si lo manda debe ser su propio correo. */
-    function autorDelCambioValido() {
-      return (!('actualizadoPor' in request.resource.data)
-              || request.resource.data.actualizadoPor == request.auth.token.email)
-          && (esPropietario() || 'actualizadoPor' in request.resource.data);
-    }
-
     /* ---------- Debe existir en TODAS las versiones (create y update) ---------- */
 
     /* El `id` del documento debe coincidir con el del payload. Se comprueba en
@@ -222,49 +230,36 @@ service cloud.firestore {
     /* ================= Colección: auditorias ================= */
 
     match /auditorias/{auditoriaId} {
-      /* LECTURA: cualquier miembro del personal con correo verificado. */
-      allow read: if activo();
 
-      /* CREACIÓN: solo el propio autor (no se crea a nombre de otro), con id del
-         documento igual al del payload y esquema completo válido (los campos
-         obligatorios son implícitos: si falta cualquiera, contenidoValido()
-         falla al leerlo). */
-      allow create: if activo()
-                    && idCoherente(auditoriaId)
-                    && autorValido()
-                    && contenidoValido();
+      /* ¿El documento lo creó la sesión actual? `resource` (el documento tal como
+         está HOY en el servidor) solo existe dentro de este `match`, por eso la
+         función se declara aquí y no en el ámbito del servicio.
+         Se usa para saber si un cambio es «del dueño» (puede omitir
+         actualizadoPor) o «ajeno» (debe firmarlo). NO limita el borrado: el
+         usuario autorizado puede borrar cualquier folio. */
+      function esPropietario() {
+        return resource.data.uid == request.auth.uid;
+      }
 
-      /* ACTUALIZACIÓN: cualquier usuario activo (trabajo simultáneo en un mismo
-         folio), pero sin poder tocar la identidad del creador (uid, email, id,
-         creado son inmutables) y declarando quién hace el cambio en los updates
-         ajenos (actualizadoPor == correo del token). Si el dueño envía
-         actualizadoPor, también debe ser su propio correo: nadie firma a nombre
-         de otro. Además el cambio debe ser AUDITABLE y, si el folio ya venció,
-         solo puede BORRARLO la purga automática (ver abajo). */
-      allow update: if activo()
-                    && identidadIntacta()
-                    && idCoherente(resource.data.id)
-                    && autorDelCambioValido()
-                    && cambioAuditable()
-                    && contenidoValido();
+      /* Reglas de quién firma el cambio (se declara aquí porque usa
+         esPropietario(), que necesita `resource` del `match`):
+         · Si `actualizadoPor` ESTÁ PRESENTE, debe ser SIEMPRE igual al correo del
+           token. Vale también para el dueño: nadie puede firmar un cambio a
+           nombre de otro (anti-suplantación / no repudio).
+         · Si es un update AJENO (no es el dueño), el campo es OBLIGATORIO.
+         · El dueño queda exento de ENVIARLO (compatibilidad con la app antigua en
+           caché), pero si lo manda debe ser su propio correo.
+         OJO: en Firestore, una función declarada dentro de un `match` NO es
+         visible desde una función del ámbito del servicio; por eso ambas viven
+         aquí. */
+      function autorDelCambioValido() {
+        return (!('actualizadoPor' in request.resource.data)
+                || request.resource.data.actualizadoPor == request.auth.token.email)
+            && (esPropietario() || 'actualizadoPor' in request.resource.data);
+      }
 
-      /* BORRADO: tres caminos, todos con correo verificado.
-         1) El DUEÑO del folio (comportamiento de siempre).
-         2) La GERENCIA (esDeLaLista), para registros ajenos.
-         3) LA PURGA AUTOMÁTICA de folios vencidos (Fase 4): un folio
-            FINALIZADO (paso >= 5) al que ya le pasaron 7 días desde su
-            finalización — o desde `creado` en los folios atrasados — lo puede
-            borrar CUALQUIER usuario activo. Es una condición ACOTADA (no abre
-            el borrado arbitrario: solo aplica a folios vencidos) y replica el
-            criterio de depuracion.js. `finalizadoEn` lo sella la app con la hora
-            del reloj del cliente al llegar al Paso 5 (las reglas no tienen
-            "servidor": request.time en un update normal se puede fijar por el
-            cliente, así que se usa el campo y se acota a fechas no futuras). */
-      allow delete: if activo() && (esPropietario() || esDeLaLista() || folioVencido());
-
-      /* ---------- Trazabilidad y protección de datos (R2) ---------- */
-
-      /* QUÉ CAMPO MANDA EN LA PURGA (idéntico a depuracion.js:esElegibleParaPurga):
+      /* ¿El folio ya venció? (purga automática de la Fase 4)
+         QUÉ CAMPO MANDA EN LA PURGA (idéntico a depuracion.js:esElegibleParaPurga):
            · `paso >= 5`  → el folio está FINALIZADO (ciclo cerrado);
            · la antigüedad se mide por `finalizadoEn` cuando existe (> 0), y por
              `creado` cuando NO existe. Ese segundo caso cubre los folios
@@ -276,7 +271,9 @@ service cloud.firestore {
              ella borraría folios recién capturados.
          Si el documento no trae NINGUNA de las dos marcas, `finDeCiclo()` devuelve
          `creado` igualmente; un documento sin `creado` no pasa `contenidoValido()`,
-         así que no puede existir en la colección. */
+         así que no puede existir en la colección.
+         Se declara aquí (antes de `allow delete`) porque en Firestore una función
+         debe estar definida ANTES de la regla que la usa. */
       function finDeCiclo(d) {
         return ('finalizadoEn' in d && d.finalizadoEn is int && d.finalizadoEn > 0)
                ? d.finalizadoEn : d.creado;
@@ -285,9 +282,78 @@ service cloud.firestore {
         return d.paso is int && d.paso >= 5;
       }
       function folioVencido() {
-        return finalizado(resource.data)
+        /* Se comprueba `resource != null` (en un `delete` el documento existe, pero
+           así la función es segura también si se invoca donde no lo hay) y se
+           dejan las dos condiciones en orden: primero el paso, después la fecha,
+           sin leer `finDeCiclo` si el folio no está finalizado. */
+        return resource != null
+            && resource.data.paso is int
+            && resource.data.paso >= 5
             && request.time.toMillis() - finDeCiclo(resource.data) >= 604800000;
       }
+
+      /* LECTURA: solo el usuario autorizado (activo() incluye el correo único). */
+      allow read: if activo();
+
+      /* CREACIÓN: solo el propio autor (no se crea a nombre de otro), con id del
+         documento igual al del payload y esquema completo válido (los campos
+         obligatorios son implícitos: si falta cualquiera, contenidoValido()
+         falla al leerlo). Como solo hay un correo autorizado, en la práctica el
+         `uid` del autor es siempre el de refaccionariahepa@gmail.com; los folios
+         históricos de otras cuentas se conservan tal cual y se pueden borrar. */
+      allow create: if activo()
+                    && idCoherente(auditoriaId)
+                    && autorValido()
+                    && contenidoValido();
+
+      /* ACTUALIZACIÓN: el usuario autorizado (trabajo simultáneo en un mismo
+         folio, incluso desde dos dispositivos con el mismo correo), pero sin
+         poder tocar la identidad del creador (uid, email, id, creado son
+         inmutables) y declarando quién hace el cambio en los updates ajenos
+         (actualizadoPor == correo del token). Si el dueño envía
+         actualizadoPor, también debe ser su propio correo: nadie firma a nombre
+         de otro. Además el cambio debe ser AUDITABLE. */
+      allow update: if activo()
+                    && identidadIntacta()
+                    && idCoherente(resource.data.id)
+                    && autorDelCambioValido()
+                    && cambioAuditable()
+                    && contenidoValido();
+
+      /* BORRADO: dos caminos, ambos con el usuario autorizado.
+         1) EL USUARIO AUTORIZADO (refaccionariahepa@gmail.com) puede borrar
+            CUALQUIER folio, sin importar qué cuenta lo creó. Es intencional:
+            existen registros históricos de cuentas anteriores
+            (c.moralesm1997@gmail.com u otras) que deben poder eliminarse, y con
+            un solo usuario no tiene sentido discriminar por autor. El no repudio
+            se conserva por otra vía: el borrado MANUAL deja constancia en
+            `auditorias/{id}/historial` (ver store.remove() en app.js).
+         2) LA PURGA AUTOMÁTICA de folios vencidos (Fase 4): un folio
+            FINALIZADO (paso >= 5) al que ya le pasaron 7 días desde su
+            finalización — o desde `creado` en los folios atrasados — lo puede
+            borrar el usuario autorizado. Es una condición ACOTADA y replica el
+            criterio de depuracion.js. `finalizadoEn` lo sella la app con la hora
+            del reloj del cliente al llegar al Paso 5 (las reglas no tienen
+            "servidor": request.time en un update normal se puede fijar por el
+            cliente, así que se usa el campo y se acota a fechas no futuras).
+         Como `activo()` ya exige el correo autorizado, ambos caminos quedan
+         cerrados para cualquier otra cuenta. */
+      /* BORRADO: el usuario AUTORIZADO puede borrar CUALQUIER folio.
+         Es el requisito explícito de la operación: existen registros históricos
+         creados por cuentas anteriores (c.moralesm1997@gmail.com u otras) que
+         deben poder eliminarse, y con un solo usuario habilitado no tiene sentido
+         discriminar por autor. `activo()` ya exige ese correo único, así que
+         ninguna otra cuenta puede llegar aquí.
+         NO se compara `resource.data.uid` con `request.auth.uid` en esta regla:
+         además de innecesario (el correo ya lo garantiza), el emulador lanza un
+         «evaluation error» al comparar `resource` con `request.auth` en un
+         `delete` cuando el cliente no leyó antes el documento, y eso convertía un
+         borrado legítimo en un permission-denied.
+         El no repudio se conserva por otra vía: el borrado MANUAL deja constancia
+         en `auditorias/{id}/historial` (ver store.remove() en app.js). */
+      allow delete: if activo();
+
+      /* ---------- Trazabilidad y protección de datos (R2) ---------- */
 
       /* ¿El update deja el folio sin identificar? Antes bastaba con mandar
          `folio: ""` y `proveedor: ""` para que el registro perdiera su identidad
@@ -326,9 +392,9 @@ service cloud.firestore {
          `auditorias/{id}/historial/{cambioId}` guarda QUIÉN cambió qué: es la
          evidencia que faltaba cuando un campo se vaciaba (hallazgo B) o un folio
          se borraba (hallazgo B').
-           · crear: cualquier usuario activo, firmando con SU correo y con una
-             marca de tiempo del SERVIDOR (no falsificable);
-           · leer:   cualquier usuario activo (es el mismo personal);
+           · crear: el usuario autorizado, firmando con SU correo y con una marca
+             de tiempo del SERVIDOR (no falsificable);
+           · leer:   el usuario autorizado (es el mismo operador);
            · modificar y borrar: NADIE. Un historial que se puede editar no es un
              historial. Las reglas del documento padre NO se heredan aquí, así que
              este `match` es la única puerta.

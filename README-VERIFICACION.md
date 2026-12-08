@@ -426,10 +426,37 @@ folio (con las columnas Real PV / Real BR / Real total y sin columnas SICAR /
 ajuste de inventario». Se prueba el PDF con **1 partida**, con **muchas partidas**
 (obliga a saltar de página), con una **auditoría vieja** y en el **reporte del día**.
 
-## Lectura vs escritura
+## Usuario único: lectura vs escritura
 
-- **Leer** auditorías: cualquier usuario autenticado y verificado.
-- **Crear**: usuario autenticado y verificado, con su propio `uid`/`email`.
-- **Editar**: solo el dueño del registro.
-- **Borrar**: solo el dueño, o el correo listado en `esDeLaLista()` de
-  `firestore.rules`.
+Toda la plataforma está habilitada para **un único correo**:
+`refaccionariahepa@gmail.com`. `activo()` en `firestore.rules` exige, además de sesión,
+correo verificado y cuenta no deshabilitada, que el token pertenezca a ese correo. Por
+tanto **cualquier otra cuenta de Firebase Auth** —incluida la antigua
+`c.moralesm1997@gmail.com` y cualquier cuenta nueva— queda **denegada para leer, crear,
+actualizar y eliminar** tanto en `auditorias` como en `auditorias/{id}/historial`.
+
+- **Leer** auditorías: el usuario autorizado.
+- **Crear**: el usuario autorizado, con su propio `uid`/`email` (la identidad del creador
+  es inmutable: `uid`, `email`, `id` y `creado` no pueden cambiar al editar).
+- **Editar**: el usuario autorizado, firmando el cambio (`actualizadoPor` = correo del
+  token). Dos **dispositivos de la misma cuenta** pueden trabajar el mismo folio a la vez
+  sin pisarse (fusión por partida con `runTransaction` + `onSnapshot`).
+- **Borrar**: el usuario autorizado puede borrar **cualquier folio**, sin importar qué
+  cuenta lo creó. Es lo que permite eliminar los registros históricos de cuentas
+  anteriores. El borrado manual deja constancia en `auditorias/{id}/historial`; además se
+  conserva la **purga automática de folios vencidos (> 7 días tras el Paso 5)**.
+
+En la interfaz, si alguien inicia sesión con otro correo, `app.js` (`mostrarApp`) muestra
+la pantalla **«Acceso restringido»** —indicando que solo está habilitado
+`refaccionariahepa@gmail.com`— con un botón para **cerrar sesión**, sin intentar lecturas
+ni escrituras que el servidor va a denegar.
+
+> **Importante — Firebase Console → Authentication → Users:** deshabilita o **elimina**
+> las cuentas antiguas (como `c.moralesm1997@gmail.com`) si ya no se desean conservar.
+> Estas reglas ya las deniegan en Firestore, pero deshabilitarlas impide que alguien
+> siquiera pueda iniciar sesión con ellas.
+>
+> El correo está escrito en `firestore.rules` (`esUsuarioAutorizado()`) y en `app.js`
+> (`CORREO_AUTORIZADO`) porque las reglas no pueden importar JavaScript. La prueba
+> `el correo autorizado coincide en firestore.rules y app.js` de `tests/esquema.test.cjs`
+> falla si los dos archivos se separan.

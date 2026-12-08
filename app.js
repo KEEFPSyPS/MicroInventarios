@@ -34,6 +34,21 @@ import {generarReporte, dibujarReporte} from "./reporte.js";
 import {cuerpoHistorial, vistaHistorial, cuentaBuscador} from "./historial.js";
 
 
+/* ===== Usuario ÚNICO autorizado de la plataforma =====
+   La operación real la lleva una sola persona. Esta constante tiene que coincidir
+   EXACTAMENTE con `esUsuarioAutorizado()` de firestore.rules (hay una prueba en
+   tests/esquema.test.cjs que contrasta los dos archivos y falla si se separan).
+   Se comprueba en la interfaz para dar un aviso claro ANTES de intentar
+   operaciones que el servidor va a denegar; la seguridad real vive en las reglas,
+   no aquí. */
+const CORREO_AUTORIZADO = "refaccionariahepa@gmail.com";
+/* ¿El correo de la sesión es el usuario autorizado? Comparación sin distinguir
+   mayúsculas ni espacios: los correos de Firebase Auth llegan normalizados, pero
+   un token manipulado a mano no debe colarse por un espacio. */
+function esCorreoAutorizado(email){
+  return String(email == null ? "" : email).trim().toLowerCase() === CORREO_AUTORIZADO;
+}
+
 /* Si projectId queda vacío, la página guarda en este navegador (modo local). */
 const cloud = !!firebaseConfig.projectId && !!firebaseConfig.apiKey;
 let db = null, auth = null, usuario = null;
@@ -144,11 +159,16 @@ function esPorTopeDePartidas(err, a){
   return ps.length > MAX_PARTIDAS;
 }
 
+/* Aviso cuando el servidor rechaza una escritura por permisos. Ya NO existe el
+   caso «lo capturó otra cuenta»: con un único usuario autorizado, un
+   permission-denied indica o bien que la sesión no es la del correo habilitado,
+   o bien que la cuenta está deshabilitada / sin verificar. Se prefiere el mensaje
+   que traiga el error (más específico) y, si no, el aviso fijo de permisos. */
 function motivoPermiso(err){
   const detalle = (err && err.message) || (err && err.cause && err.cause.message) || "";
-  /* El caso «otra cuenta» ya trae su propia explicación (y el correo del autor):
-     se muestra tal cual, que es más útil que el texto genérico. */
-  if(/la capturó otra cuenta/.test(detalle)) return detalle;
+  /* Los mensajes propios (correo no autorizado, cuenta deshabilitada, correo sin
+     verificar) ya explican la causa y el remedio: se muestran tal cual. */
+  if(/solo está habilitada para|correo sin verificar|no está verificado|está deshabilitada/i.test(detalle)) return detalle;
   return AVISO_PERMISO;
 }
 
@@ -530,25 +550,36 @@ const store = {
          real está en la causa. Se normaliza para poder explicar la causa. */
       const codigo = (err && err.code) || (err && err.cause && err.cause.code) || "";
       const detalle = (err && err.message) || (err && err.cause && err.cause.message) || "";
-      /* Las reglas exigen que el documento pertenezca a quien lo escribe
-         (esPropietario: resource.data.uid == request.auth.uid). Si el registro
-         lo capturó OTRA cuenta, o se guardó antes de tener sesión y quedó sin
-         uid, Firestore responde permission-denied y el mensaje genérico de
-         "revisa tu correo" despista. Se explica la causa real. */
+      /* Las reglas exigen que la identidad del creador sea INMUTABLE
+         (identidadIntacta: uid, email, id y creado no cambian) y que todo update
+         AJENO se firme con el correo de la sesión (autorDelCambioValido). Con un
+         solo usuario autorizado, un permission-denied aquí ya NO significa «lo
+         capturó otra cuenta» —esa restricción desapareció— sino una identidad
+         manipulada o una firma ausente. El permiso denegado genérico despista, así
+         que se explica la causa real; si la consulta del registro previo falla
+         (red bloqueada), se conserva el error original. */
+      if(codigo === "permission-denied" && !esCorreoAutorizado((usuario && usuario.email) || "")){
+        /* Red de seguridad: si la sesión NO es la del usuario autorizado (p. ej.
+           una pestaña vieja con otra cuenta aún abierta), ese es el motivo real
+           del rechazo y conviene decirlo tal cual. */
+        const rechazo = new Error("Esta plataforma solo está habilitada para " + CORREO_AUTORIZADO +
+          ". Cierra la sesión y entra con esa cuenta.");
+        rechazo.code = codigo;
+        throw rechazo;
+      }
       if(codigo === "permission-denied"){
-        /* Solo se consulta el registro previo para saber si es de otra cuenta.
-           Si esta consulta falla (p. ej. la red también está bloqueada), NO se
-           reemplaza el error original: eso ocultaba la causa real y hacia que un
-           simple bloqueo de red se presentara como un problema de reglas. */
         try{
           const previo = (await this.all()).find(x=>x.id===a.id);
-          if(previo && previo.uid !== a.uid){
-            throw new Error("Esta auditoría la capturó otra cuenta" +
-              (previo.email ? " (" + previo.email + ")" : " (sin correo registrado)") +
-              ". Solo su autor puede modificarla. Abre una auditoría nueva o pide a gerencia que la borre.");
+          /* La identidad del folio no debe cambiar al guardarlo. Si el documento
+             del servidor trae otro uid/email, el rechazo viene de
+             identidadIntacta() y hay que decir qué campo se está intentando
+             pisar (nunca sugerir que «otra cuenta» impide trabajar). */
+          if(previo && (previo.uid !== a.uid || previo.email !== a.email)){
+            throw new Error("No se guardó: la identidad del folio (uid/email del creador) no puede cambiar. " +
+              "Recarga la página para tomar la versión más reciente del servidor y vuelve a intentarlo.");
           }
         }catch(interior){
-          if(interior && /la capturó otra cuenta/.test(interior.message||"")) throw interior;
+          if(interior && /la identidad del folio/.test(interior.message||"")) throw interior;
         }
       }
       /* Se reenvía el fallo con el código y el mensaje ya normalizados: el error
@@ -567,9 +598,10 @@ const store = {
      revisarlo.
 
      DOS MODOS, a propósito:
-       · Borrado MANUAL (Historial, dueño o gerencia) → `remove(id)`:
-         escribe la constancia en `auditorias/{id}/historial` dentro de la MISMA
-         transacción. Es el R2: un borrado a mano deja rastro.
+       · Borrado MANUAL (Historial; el usuario autorizado puede borrar CUALQUIER
+         folio) → `remove(id)`: escribe la constancia en
+         `auditorias/{id}/historial` dentro de la MISMA transacción. Es el R2: un
+         borrado a mano deja rastro de quién lo hizo.
        · PURGA AUTOMÁTICA por vencimiento (Fase 4, `purgarFoliosVencidos()`) →
          `remove(id, { sinHistorial: true })`: un folio de más de una semana ya
          cumplió su ciclo y la purga NO deja rastro adicional (si lo dejara, el
@@ -610,21 +642,12 @@ const store = {
       }), 15000, "eliminar");
     }catch(err){
       badgeError();
-      /* Misma causa que en save(): la regla delete exige ser el dueño del
-         registro (o estar en la lista de gerencia). Si lo capturó otra cuenta,
-         el permission-denied genérico no explica nada al usuario. */
-      if(err && err.code === "permission-denied"){
-        try{
-          const previo = (await this.all()).find(x=>x.id===id);
-          if(previo && usuario && previo.uid !== usuario.uid){
-            throw new Error("Esta auditoría la capturó otra cuenta" +
-              (previo.email ? " (" + previo.email + ")" : " (sin correo registrado)") +
-              ". Solo su autor o gerencia pueden eliminarla.");
-          }
-        }catch(interior){
-          if(interior && /la capturó otra cuenta/.test(interior.message||"")) throw interior;
-        }
-      }
+      /* El borrado ya NO se limita al autor del folio: el usuario autorizado
+         (refaccionariahepa@gmail.com) puede eliminar cualquier folio, sin
+         importar qué cuenta lo creó (`activo()` de firestore.rules exige ese
+         correo). Por eso aquí NO se intenta adivinar «lo capturó otra cuenta»:
+         ese mensaje describía una restricción que ya no existe y confundía.
+         Solo queda explicar la causa real del fallo (red, permisos, sesión). */
       throw new Error(firebaseError(err));
     }
   }
@@ -763,6 +786,36 @@ async function mostrarApp(u){
     }
     return;
   }
+  /* ===== Bloqueo por usuario NO autorizado (usuario único) =====
+     Solo refaccionariahepa@gmail.com puede operar. Si alguien inicia sesión en
+     Firebase Auth con otra cuenta (una cuenta antigua como
+     c.moralesm1997@gmail.com, o cualquier otra), aquí se corta el flujo ANTES de
+     leer o escribir nada: el servidor también lo denegaría (`activo()` de
+     firestore.rules exige ese correo), pero llegar hasta un permission-denied en
+     cada pantalla sería un pésimo mensaje. Se ofrece cerrar sesión y se oculta la
+     operación; no se intenta ninguna lectura ni escritura. */
+  if(!esCorreoAutorizado(u.email)){
+    usuario = null;
+    badge.textContent = "Acceso restringido";
+    badge.style.background = "#b3391b";
+    $mail.textContent = u.email || "";
+    $sesion.hidden = false;
+    $app.hidden = false;
+    document.body.classList.remove("sin-sesion");
+    $login.classList.remove("on");
+    /* Se corta cualquier escucha en vivo o temporizador que hubiera quedado. */
+    desuscribirFolio();
+    clearInterval(temporizador);
+    $app.innerHTML = `<div class="card"><h2>Acceso restringido</h2>
+      <p class="hint">Esta plataforma está habilitada <strong>únicamente</strong> para
+      <strong>${esc(CORREO_AUTORIZADO)}</strong>.</p>
+      <p class="hint">Entraste con <strong>${esc(u.email || "una cuenta sin correo")}</strong>,
+      que no tiene permiso para ver ni modificar auditorías.</p>
+      <div class="msg msg-bad" role="alert">Cierra la sesión y vuelve a entrar con
+      ${esc(CORREO_AUTORIZADO)}.</div>
+      <div class="bar"><button class="btn" id="salirRestringido">Cerrar sesión</button></div></div>`;
+    return;
+  }
   badge.textContent = "Firebase conectado";
   badge.style.background = "#2a7a4b";
   A = blank(); vista = "nueva"; msg = "";
@@ -834,6 +887,15 @@ document.addEventListener("click", async e=>{
   if(b.id === "otraCuenta"){
     clearInterval(temporizador);
     try{ await signOut(auth); }catch(err){ alert(authError(err)); }
+    return;
+  }
+  /* Cerrar sesión desde la pantalla de ACCESO RESTRINGIDO (correo no autorizado).
+     No se pide confirmación: la persona ya está viendo el aviso y lo único que
+     quiere es salir de esa cuenta. */
+  if(b.id === "salirRestringido"){
+    b.disabled = true; b.textContent = "Cerrando…";
+    try{ await signOut(auth); }
+    catch(err){ alert(authError(err)); b.disabled = false; b.textContent = "Cerrar sesión"; }
   }
 });
 
@@ -1484,7 +1546,11 @@ function textoIndicador(){
      permisos, que es el caso más grave y el que antes pasaba desapercibido;
      aviso (gn) para el fallo de red. */
   if(autoguardadoMsg){
-    const clase = /^No tienes permiso|^Esta auditoría la capturó otra cuenta|^Este folio tiene/.test(autoguardadoMsg) ? "gr"
+    /* Rojo (gr) para un rechazo de permisos o de acceso restringido, que es el
+       caso más grave y el que antes pasaba desapercibido; ámbar (gn) para el
+       fallo de red. Ya no existe el mensaje «lo capturó otra cuenta»: con un
+       único usuario autorizado ese rechazo no puede ocurrir. */
+    const clase = /^No tienes permiso|^Esta plataforma solo está habilitada|^Este folio tiene|^No se guardó:/.test(autoguardadoMsg) ? "gr"
                 : (/Sin conexión/.test(autoguardadoMsg) ? "gn" : "gk");
     return `<span class="guardado ${clase}" role="status">${esc(autoguardadoMsg)}</span>`;
   }

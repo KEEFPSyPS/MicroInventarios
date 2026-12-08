@@ -250,9 +250,12 @@ function folio(app, n) {
   return a;
 }
 
-/* Sesión iniciada y verificada, como una pestaña del turno. */
+/* Sesión iniciada y verificada con el ÚNICO correo autorizado, como una pestaña
+   del turno. Con cualquier otro correo la app mostraría el bloqueo de acceso
+   restringido y estas pruebas dejarían de medir lo que dicen medir (el tope de
+   partidas y los mensajes de permisos/red). */
 function sesion(e) {
-  e.app.sesion.poner({ uid: "beto", email: "beto@ejemplo.mx", emailVerified: true });
+  e.app.sesion.poner({ uid: "u-aut", email: "refaccionariahepa@gmail.com", emailVerified: true });
 }
 
 test("el tope del cliente es el que se anuncia", () => {
@@ -298,13 +301,14 @@ test("un rechazo de permisos de verdad conserva su mensaje", async () => {
   const e = montar();
   sesion(e);
   e.app.setA(folio(e.app, 3));
-  const err = new Error(
-    "7 PERMISSION_DENIED: false for 'update' @ L120: this auditoria la capturó otra cuenta (ana@ejemplo.mx)"
-  );
+  /* Un rechazo REAL de permisos (las reglas no dejan escribir). Ya NO existe el
+     caso «lo capturó otra cuenta»: con un usuario autorizado único ese rechazo no
+     puede darse, así que se usa el mensaje genérico del servidor. */
+  const err = new Error("7 PERMISSION_DENIED: false for 'update' @ L120: Missing or insufficient permissions.");
   err.code = "permission-denied";
   e.sandbox.__error = err;
   await e.app.guardar();
-  assert.match(e.app.estado().rechazo, /permiso|otra cuenta/i, "un rechazo de permisos debe seguir explicándose como tal");
+  assert.match(e.app.estado().rechazo, /permiso/i, "un rechazo de permisos debe seguir explicándose como tal");
 });
 
 test("un rechazo de red no se disfraza de tope", async () => {

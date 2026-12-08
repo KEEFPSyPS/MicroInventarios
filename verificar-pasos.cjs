@@ -223,6 +223,8 @@ vm.runInContext([
   "  textoIndicador, texto: () => nodo('app').innerHTML, estado: () => ({vista, msg}), cloud,",
   "  avisoRemoto, desuscribirFolio, suscribirFolio, marcaSello,",
   "  problemaDePermiso, motivoPermiso, msgNoGuardado, AVISO_PERMISO, AVISO_RED, firebaseError,",
+  "  CORREO_AUTORIZADO, esCorreoAutorizado, mostrarApp,",
+  "  mostrarRestringido: () => nodo('app').innerHTML,",
   "  rechazo: () => rechazoGuardado, indicador: () => textoIndicador(),",
   "  guardar: () => globalThis.__guardar(),",
   "  comAbierto: () => comAbierto, alternarComentario, cerrarComentario, campoEnfocado,",
@@ -1512,9 +1514,13 @@ test("permission-denied avisa claro, no reintenta en bucle y conserva la copia l
   const r = JSON.parse(await vm.runInContext(
     "(async function(){" +
     "  const out = {};" +
-    "  usuario = { uid:'u-luis', email:'luis@ejemplo.mx', emailVerified:true };" +
+    /* Sesión con el correo AUTORIZADO: lo que se prueba aquí es el rechazo por
+       PERMISOS (un update denegado), no el bloqueo por correo. Con una cuenta no
+       autorizada el mensaje sería el de acceso restringido, que se prueba aparte. */
+    "  usuario = { uid:'u-aut', email:'refaccionariahepa@gmail.com', emailVerified:true };" +
     /* Cada intento de escritura cuenta y falla con permission-denied, tal como
-       responde Firestore cuando el documento lo capturó otra cuenta. */
+       responde Firestore cuando las reglas rechazan el documento (p. ej. porque la
+       identidad del creador intenta modificarse). */
     "  globalThis.__txIntentos = 0;" +
     "  globalThis.__setTx(async () => { globalThis.__txIntentos++; const e = new Error('Missing or insufficient permissions.');" +
     "    e.code = 'permission-denied'; throw e; });" +
@@ -2105,6 +2111,92 @@ function folioVencido(id, dias, extra) {
   }, extra || {});
 }
 
+/* ============ USUARIO ÚNICO: bloqueo en la interfaz ============
+   La seguridad real está en firestore.rules (`activo()` exige el correo), pero la
+   app debe avisar ANTES de intentar operaciones que el servidor va a denegar. */
+test("usuario único: el correo autorizado es exactamente refaccionariahepa@gmail.com", () => {
+  ok(app.CORREO_AUTORIZADO === "refaccionariahepa@gmail.com",
+    "CORREO_AUTORIZADO es el correo habilitado: " + app.CORREO_AUTORIZADO);
+  ok(app.esCorreoAutorizado("refaccionariahepa@gmail.com") === true,
+    "el correo autorizado pasa la comprobación");
+  /* Normalización defensiva: un token manipulado con espacios o mayúsculas no
+     debe colarse. */
+  ok(app.esCorreoAutorizado("  RefaccionariaHepa@Gmail.com  ") === true,
+    "la comparación ignora espacios y mayúsculas");
+  ok(app.esCorreoAutorizado("c.moralesm1997@gmail.com") === false,
+    "la cuenta antigua NO está autorizada");
+  ok(app.esCorreoAutorizado("otro@ejemplo.com") === false,
+    "cualquier otra cuenta NO está autorizada");
+  ok(app.esCorreoAutorizado("") === false && app.esCorreoAutorizado(null) === false,
+    "sin correo no hay autorización");
+});
+
+test("usuario único: una cuenta NO autorizada ve el aviso y puede cerrar sesión", async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    /* Se entra con una cuenta válida en Firebase Auth pero NO habilitada. */
+    const u = { uid:'u-legacy', email:'c.moralesm1997@gmail.com', emailVerified:true };
+    const out = {};
+    /* Nada de lecturas ni escrituras mientras dura el bloqueo. */
+    let lecturas = 0;
+    const allReal = store.all;
+    store.all = async () => { lecturas++; return []; };
+    await mostrarApp(u);
+    out.lecturas = lecturas;
+    out.html = nodo('app').innerHTML;
+    out.usuario = usuario === null ? 'null' : (usuario && usuario.email);
+    out.badge = nodo('badge').textContent;
+    store.all = allReal;
+    return JSON.stringify(out);
+  })()`, sandbox));
+  ok(/Acceso restringido/.test(r.html), "se muestra la pantalla de acceso restringido");
+  ok(/refaccionariahepa@gmail\.com/.test(r.html),
+    "el aviso dice cuál es el único correo habilitado");
+  ok(/c\.moralesm1997@gmail\.com/.test(r.html),
+    "el aviso muestra con qué cuenta se entró");
+  ok(/id="salirRestringido"/.test(r.html), "se ofrece el botón para cerrar sesión");
+  ok(/role="alert"/.test(r.html), "el bloqueo se anuncia como alerta accesible");
+  ok(r.lecturas === 0,
+    "NO se intenta leer nada con una cuenta no autorizada (evita permission-denied en pantalla)");
+  ok(r.usuario === "null", "el usuario queda sin sesión operativa en la app");
+  ok(r.badge === "Acceso restringido", "el badge lo indica: " + r.badge);
+});
+
+test("usuario único: el correo autorizado entra normal y opera", async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    const u = { uid:'u-aut', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    const out = {};
+    const allReal = store.all;
+    store.all = async () => [];
+    await mostrarApp(u);
+    out.html = nodo('app').innerHTML;
+    out.usuario = (usuario && usuario.email) || '';
+    out.restringido = /Acceso restringido/.test(nodo('app').innerHTML);
+    store.all = allReal;
+    return JSON.stringify(out);
+  })()`, sandbox));
+  ok(r.restringido === false, "el correo autorizado NO ve el bloqueo");
+  ok(r.usuario === "refaccionariahepa@gmail.com", "la sesión operativa es la del correo autorizado: " + r.usuario);
+  ok(/Paso 1/.test(r.html), "la app se pinta con normalidad");
+});
+
+test("usuario único: el correo autorizado SIN verificar sigue viendo la verificación", async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    const u = { uid:'u-aut', email:'refaccionariahepa@gmail.com', emailVerified:false };
+    const out = {};
+    const allReal = store.all;
+    store.all = async () => [];
+    await mostrarApp(u);
+    out.html = nodo('app').innerHTML;
+    out.restringido = /Acceso restringido/.test(out.html);
+    out.verificacion = /Verifica tu correo/.test(out.html);
+    store.all = allReal;
+    return JSON.stringify(out);
+  })()`, sandbox));
+  ok(r.restringido === false, "verificar el correo no es lo mismo que estar restringido");
+  ok(r.verificacion === true, "se pide verificar el correo (las reglas lo exigen)");
+});
+
+
 test("purga: si store.remove() falla NO se bloquea el reintento posterior", async () => {
   /* Primer intento: el borrado falla (reglas sin desplegar → permission-denied). */
   const r = JSON.parse(await vm.runInContext(`(async function(){
@@ -2113,6 +2205,9 @@ test("purga: si store.remove() falla NO se bloquea el reintento posterior", asyn
     globalThis.__lsDel('purga_vista');
     const removeReal = store.remove, allReal = store.all;
     /* store.remove() rechaza como lo haría un permission-denied real. */
+
+
+
     store.remove = async () => { const e = new Error('Missing or insufficient permissions.'); e.code = 'permission-denied'; throw e; };
     globalThis.__listaLectura = [ ${JSON.stringify(folioVencido("V-1", 9))}, ${JSON.stringify(folioVencido("V-2", 8))} ];
     store.all = async () => globalThis.__listaLectura;
@@ -2229,3 +2324,49 @@ test("purga: el folio ABIERTO que venció también se purga y la pantalla lo sue
 });
 
 
+
+
+
+/* ============ Borrado libre de cualquier folio (sin autor ni gerencia) ============
+   El mensaje «Esta auditoría la capturó otra cuenta… Solo su autor o gerencia pueden
+   eliminarla» describía una restricción que ya no existe: el usuario autorizado puede
+   borrar CUALQUIER folio y el rastro queda en el historial. */
+test("borrado: ya NO existe el mensaje de autor/gerencia y el folio ajeno se borra", async () => {
+  const src = fs.readFileSync("app.js", "utf8");
+  ok(!/Solo su autor o gerencia pueden eliminarla/.test(src),
+    "el mensaje de autor/gerencia ya no está en app.js");
+  ok(!/Solo su autor puede modificarla/.test(src),
+    "tampoco queda el mensaje de «solo su autor»");
+  ok(!/esDeLaLista/.test(src), "app.js no menciona la lista de gerencia");
+
+  /* store.remove() sobre un folio de OTRA cuenta debe intentarse (no se bloquea en
+     el cliente): el servidor lo permite y el rastro queda en el historial. */
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u-aut', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    /* El documento del servidor lo creó otra cuenta (registro histórico). */
+    globalThis.__remoto = { id:'AJENO-1', uid:'u-legacy', email:'c.moralesm1997@gmail.com',
+      folio:'AJENO-1', proveedor:'ACME', paso:3, fecha:'2026-06-10', creado:1700000000000,
+      verificador:'V', partidas:[{ pid:'p1', codigo:'A1', desc:'X', fact:'1', recib:'1',
+        realPV:'1', realBR:'0', real:'1' }] };
+    globalThis.__historial = null;
+    globalThis.__borrado = null;
+    const out = {};
+    const txReal = globalThis.runTransaction;
+    /* Transacción mínima: el folio existe y se captura la constancia y el delete. */
+    globalThis.runTransaction = async (_db, fn) => await fn({
+      get: () => Promise.resolve({ exists: () => true, data: () => globalThis.__remoto }),
+      set: (ref, datos) => { globalThis.__historial = datos; },
+      delete: () => { globalThis.__borrado = 'borrado'; }
+    });
+    try { await store.remove('AJENO-1'); out.error = ''; }
+    catch (e) { out.error = String(e && e.message || e); }
+    globalThis.runTransaction = txReal;
+    out.borrado = globalThis.__borrado;
+    out.constancia = globalThis.__historial ? String(globalThis.__historial.detalle || '') : '';
+    return JSON.stringify(out);
+  })()`, sandbox));
+  ok(r.error === "", "borrar el folio de otra cuenta NO falla en el cliente: " + r.error);
+  ok(r.borrado === "borrado", "el documento se elimina");
+  ok(/Eliminado por refaccionariahepa@gmail\.com/.test(r.constancia),
+    "queda constancia de quién lo eliminó en el historial: " + r.constancia);
+});

@@ -1,10 +1,17 @@
 /* ===========================================================================
  * tests/simultaneo.test.cjs — Edición SIMULTÁNEA del mismo folio (emulador).
  * ---------------------------------------------------------------------------
- * Dos clientes autenticados con cuentas DISTINTAS editan el mismo folio a la vez.
+ * Dos DISPOSITIVOS de la MISMA cuenta autorizada editan el mismo folio a la vez.
  * Se usa el emulador de Firestore con las reglas REALES (firestore.rules) y la
  * política de fusión REAL (fusion.js). Es el escenario que en producción perdería
  * datos con el antiguo setDoc().
+ *
+ * USUARIO ÚNICO: la plataforma solo habilita refaccionariahepa@gmail.com. El
+ * trabajo simultáneo sigue siendo real (la misma persona con el móvil y la
+ * computadora, o dos pestañas), así que los dos clientes usan ESE correo con
+ * `uid` distintos: son dos sesiones del mismo usuario, no dos usuarios. Así se
+ * conserva intacta toda la cobertura de fusión concurrente sin romper la regla
+ * de correo único.
  *
  * EJECUCIÓN:
  *   npm run test:rules
@@ -12,7 +19,7 @@
  *   firebase emulators:exec --only firestore "node --test tests/simultaneo.test.cjs"
  *
  * CASOS CUBIERTOS (los exigidos para el trabajo en dos dispositivos):
- *   1. Partidas DISTINTAS: cada usuario toca su propia fila → no se pierde ninguna.
+ *   1. Partidas DISTINTAS: cada dispositivo toca su propia fila → no se pierde ninguna.
  *   2. La MISMA partida: ganan los números más recientes.
  *  2b. Campos DISTINTOS de la MISMA partida (recib de uno, realPV/realBR del otro):
  *      se conservan los dos cambios, porque un vacío nunca pisa un dato capturado.
@@ -35,8 +42,13 @@ const { doc, setDoc, getDoc, runTransaction, serverTimestamp } = require("fireba
 let fusionar, asignarPids, marcarBorrada;
 
 const PROJECT_ID = "microinventarios-simultaneo-test";
-const ANA = "ana@ejemplo.mx";
-const BETO = "beto@ejemplo.mx";
+
+/* EL ÚNICO CORREO AUTORIZADO (firestore.rules:esUsuarioAutorizado). Los dos
+   «clientes» de las pruebas son dos SESIONES/DISPOSITIVOS de esa misma cuenta:
+   mismo correo, `uid` distinto (cada dispositivo tiene su propia sesión). */
+const CUENTA = "refaccionariahepa@gmail.com";
+const ANA = CUENTA;
+const BETO = CUENTA;
 
 let entorno;
 
