@@ -1,4 +1,4 @@
-/* ===========================================================================
+﻿/* ===========================================================================
  * app.js — lógica de Microinventarios (extraída de index.html).
  * Módulo ES: importa Firebase (CDN ESM) y la config de ./firebase-config.js.
  * Se sirve como archivo estático y lo carga <script type="module" src="./app.js">.
@@ -18,8 +18,12 @@ import {buscarRegistros, normalizarTexto} from "./busqueda.js";
    el MISMO folio y la escritura no debe pisar el trabajo del otro. Ver fusion.js. */
 import {fusionar,asignarPids,firmar,firma,marcarCampo,CAMPOS_MARCA,requiereConfirmacionDeVaciado} from "./fusion.js";
 /* Contrato ÚNICO de datos (topes, campos, motivo/comentario). Ver esquema.js.
-   Antes los topes vivían duplicados en app.js, fusion.js y firestore.rules. */
-import {MAX_PARTIDAS,TOPES,ULTIMO_PASO,textoLimitado,textosPartidaValidos,motivoVisible,motivoVigente,tieneComentario} from "./esquema.js";
+   Antes los topes vivían duplicados en app.js, fusion.js y firestore.rules.
+   Desde aquí también sale la REGLA de qué folio está terminado (folioTerminado)
+   y el avance 0–100 % con semáforo (avanceFolio/barraAvanceHTML), para que la
+   pantalla de captura, el Historial y el PDF hablen del MISMO criterio. */
+import {MAX_PARTIDAS,TOPES,ULTIMO_PASO,textoLimitado,textosPartidaValidos,motivoVisible,motivoVigente,tieneComentario,
+        pasoCompleto,folioTerminado,avanceFolio,barraAvanceHTML,textoAvance} from "./esquema.js";
 /* Purga automática de folios vencidos (7 días tras finalizar). Ver depuracion.js.
    `separarVencidos` se usa para purgar SIN lecturas extra cuando el Historial ya
    trajo la lista (una sola lectura de Firestore sirve para las dos cosas). */
@@ -854,18 +858,10 @@ if(cloud){
 }
 
 /* ===== Utilidades ===== */
-/* ¿La partida tiene diferencia entre lo facturado y lo recibido? Es la condición
-   que exige el motivo en el Paso 3 (y el mismo criterio lo usa el Paso 5 para
-   resaltar la fila). Una partida sin capturar lo recibido NO tiene diferencia:
-   todavía no se puede saber. */
-function hayDiferenciaEsquema(p){
-  if(!p) return false;
-  const fact = p.fact === "" || p.fact == null ? null : Number(p.fact);
-  const recib = p.recib === "" || p.recib == null ? null : Number(p.recib);
-  if(fact == null || recib == null) return false;
-  if(!isFinite(fact) || !isFinite(recib)) return false;
-  return fact !== recib;
-}
+/* ¿La partida tiene diferencia entre lo facturado y lo recibido? La lógica vive en
+   esquema.js:hayDiferencia() (importada arriba): es la MISMA condición que exige
+   el motivo en el Paso 3, la que resalta la fila en el Paso 5 y la que usa el
+   reparto de avance, así que no puede haber dos criterios distintos. */
 
 const $ = s=>document.querySelector(s);
 const num = v=>(v===""||v==null)?null:Number(v);
@@ -951,12 +947,19 @@ function resultado(p){
   if(r<0)t.push("Faltante en recepción"); if(r>0)t.push("Sobrante en recepción");
   return t.length?t.join(" / "):"Conforme";
 }
-/* Una auditoría está completa solo si tiene partidas y todas traen recibido y
-   real capturados. Se protege contra documentos viejos sin "partidas":
-   sin esta guarda, resumen() y el historial fallaban y la tabla salía vacía
-   aunque sí hubiera registros guardados. */
-const completa = a=>Array.isArray(a&&a.partidas)&&a.partidas.length>0&&
-  a.partidas.every(p=>p&&p.recib!==""&&p.real!=="");
+/* Una auditoría está terminada (100 %) solo si cumple TODO el flujo: pasos 1 a 4
+   completos y haber llegado al Paso 5. El criterio vive en esquema.js
+   (folioTerminado) y es el MISMO que usan el Historial, el PDF por folio y el
+   PDF del día.
+   POR QUÉ CAMBIÓ: antes solo se miraba `p.recib !== "" && p.real !== ""`, y como
+   sumarReal() da valor a `real` en cuanto se captura UNA de las dos divisiones
+   del conteo, un folio suspendido en el Paso 4 con `realPV` lleno y `realBR`
+   vacío brincaba a Terminadas sin haber llegado nunca al Paso 5. Ahora se exigen
+   AMBOS conteos y el Paso 5; mientras falte algo (o el usuario haya regresado a
+   un paso anterior para corregir) el folio se queda en «En captura».
+   Se protege además contra documentos viejos sin "partidas": sin esta guarda,
+   resumen() y el historial fallaban y la tabla salía vacía. */
+const completa = a=>folioTerminado(a);
 function resumen(list){
   let part=0,hall=0,falt=0,sobr=0,recib=0,real=0,realPV=0,realBR=0,fact=0;
   /* Se comprueba cada nivel: un documento antiguo sin "partidas" (o con una
@@ -988,20 +991,29 @@ function resumen(list){
    un documento abierto desde el historial puede no traerlas y estos predicados
    rompían la pantalla. */
 const partidasSeguras = a=>Array.isArray(a&&a.partidas)?a.partidas:[];
+/* Las condiciones de cada paso viven en esquema.js:pasoCompleto() desde que el
+   Historial (En captura / Terminadas) y el PDF necesitan el MISMO criterio que
+   la pantalla. Antes estaban duplicadas aquí y bastaba tocar una para que un
+   folio apareciera en «Terminadas» sin estarlo. El texto de cada paso se queda
+   en app.js porque es solo presentación. */
 const pasos = [
-  {t:"Datos de la factura", ok:a=>!!(a.fecha&&String(a.proveedor||"").trim()&&String(a.folio||"").trim())},
-  {t:"Partidas facturadas", ok:a=>{const ps=partidasSeguras(a);return ps.length>0&&ps.every(p=>p&&String(p.codigo||"").trim()&&String(p.desc||"").trim()&&num(p.fact)>0)}},
+  {t:"Datos de la factura", ok:a=>pasoCompleto(a, 1)},
+  /* Paso 2: cada partida con código, descripción y cantidad facturada (> 0). */
+  {t:"Partidas facturadas", ok:a=>pasoCompleto(a, 2)},
   /* Paso 3: además de capturar lo recibido, toda partida con DIFERENCIA entre lo
      facturado y lo recibido exige un MOTIVO (se anota en la misma fila). Si la
      partida cuadra, no se pide nada. La regla vive en hayDiferencia() del
      esquema, compartida con las pruebas. */
-  {t:"Recepción física", ok:a=>{const ps=partidasSeguras(a);return ps.length>0&&ps.every(p=>p&&p.recib!==""&&(!hayDiferenciaEsquema(p)||String(p.motivo||"").trim()))}},
-  /* El verificador YA NO se captura ni se exige: sale del correo de la sesión y
-     se autocompleta al entrar al Paso 4 (ver sincronizarVerificador()). Se dejó de
-     pedir como requisito para que el paso avance con solo el conteo PV/BR; una
-     auditoría vieja que ya lo traiga escrito lo conserva. */
-  {t:"Conteo en anaquel", ok:a=>{const ps=partidasSeguras(a);return ps.length>0&&ps.every(p=>p&&p.realPV!==""&&p.realBR!=="")}},
-  {t:"Hallazgos y reporte", ok:()=>true}
+  {t:"Recepción física", ok:a=>pasoCompleto(a, 3)},
+  /* Paso 4: se exigen LAS DOS divisiones del conteo (realPV y realBR). `real` es
+     la suma y no basta: con solo PV capturado el folio sigue en captura.
+     El verificador YA NO se captura ni se exige: sale del correo de la sesión y
+     se autocompleta al entrar al Paso 4 (ver sincronizarVerificador()).
+     Una auditoría vieja que ya lo traiga escrito lo conserva. */
+  {t:"Conteo en anaquel", ok:a=>pasoCompleto(a, 4)},
+  /* Paso 5: cierre del ciclo. Solo cuenta como «llegado» cuando el documento
+     está en el Paso 5 (llegoAlUltimoPaso). */
+  {t:"Hallazgos y reporte", ok:a=>pasoCompleto(a, ULTIMO_PASO)}
 ];
 const ULTIMO = pasos.length; /* 5: se usa en las guardas de paso en lugar de un 6 fijo */
 /* Navegación libre entre pasos.
@@ -1598,8 +1610,57 @@ function render(){
     const k=i+1, ok=p.ok(A);
     return `<button data-go="${k}" class="${k===n?"on":""} ${ok?"done":""}" aria-current="${k===n?"step":"false"}"><b>Paso ${k}</b>${p.t}</button>`;
   }).join("");
-  $("#app").innerHTML = `<div class="steps">${steps}</div><div class="card">${paso(n)}</div>${msg?`<div class="msg">${esc(msg)}</div>`:""}`;
+  /* Barra de avance (0–100 %) junto a la barra de pasos, con el color del
+     semáforo (rojo 0–49, ámbar 50–99, verde solo al 100 %). El HTML sale de
+     esquema.js:barraAvanceHTML y NO usa style="..." inline (CSP). Se actualiza
+     en vivo desde los manejadores de `input`/`change` (ver actualizarBarraAvance)
+     sin repintar #app, para no perder el foco ni cerrar el panel del comentario. */
+  $appBarra = `<div class="barra-pasos" id="barraPasos" data-pct="${avanceFolio(A).porcentaje}">` +
+    `<div class="steps">${steps}</div>` +
+    `<div class="prog-paso" id="progPaso">${barraAvanceHTML(A, {etiqueta:"Avance del folio"})}</div>` +
+    `</div>`;
+  $("#app").innerHTML = `${$appBarra}<div class="card">${paso(n)}</div>${msg?`<div class="msg">${esc(msg)}</div>`:""}`;
   msg="";
+}
+
+/* Refresca EN VIVO la barra de avance de la pantalla de captura.
+   POR QUÉ NO SE REPINTA #app: cualquier innerHTML nuevo destruye el campo que
+   se está escribiendo (se pierde el foco, y en móvil se cierra el teclado) y
+   cierra el panel del comentario del Paso 4. Por eso se actualizan solo el
+   `value` del <progress>, la clase del semáforo y el texto del porcentaje.
+   Es la MISMA función de esquema.js que pinta la barra completa, así que el
+   porcentaje y el color de la pantalla y del Historial no pueden discrepar. */
+let $appBarra = "";
+function actualizarBarraAvance(){
+  const cont = document.getElementById("progPaso");
+  /* No hay barra (vista Historial o sin folio pintado): nada que actualizar.
+     También se protege el caso de un documento sin querySelector (un DOM muy
+     reducido, como el de alguna prueba): actualizar la barra NUNCA debe romper
+     la captura del campo. */
+  if(!cont || typeof cont.querySelector !== "function") return null;
+  const av = avanceFolio(A);
+  const texto = textoAvance(av.porcentaje);
+  const barra = cont.querySelector("progress.barra-avance");
+  if(barra){
+    barra.value = av.porcentaje;
+    barra.setAttribute("value", String(av.porcentaje));
+    barra.className = "barra-avance sem-" + av.color;
+    barra.setAttribute("aria-label", "Avance del folio: " + texto + (av.terminado ? " · terminado" : ""));
+  }
+  const pct = cont.querySelector(".barra-pct");
+  if(pct){
+    pct.textContent = texto;
+    pct.className = "barra-pct sem-" + av.color;
+  }
+  /* El texto solo para lectores de pantalla también se refresca: es la fuente
+     accesible del porcentaje cuando el navegador no expone <progress>. */
+  const sr = cont.querySelector(".prog .sr");
+  if(sr) sr.textContent = "Avance del folio: " + texto + (av.terminado ? " · terminado" : "");
+  const prog = cont.querySelector(".prog");
+  if(prog && prog.dataset) prog.dataset.pct = String(av.porcentaje);
+  const caja = document.getElementById("barraPasos");
+  if(caja && caja.dataset) caja.dataset.pct = String(av.porcentaje);
+  return av;
 }
 
 function paso(n){
@@ -2191,8 +2252,11 @@ async function renderHist(){
   const enCaptura = list.filter(a=>!completa(a));
   const terminadas = list.filter(a=>completa(a));
   /* Las funciones que usa historial.js viven aquí: se pasan explícitas para que el
-     módulo siga siendo puro y probable fuera del navegador. */
-  const deps = { esc, completa, resumen, ultimo: ULTIMO, num };
+     módulo siga siendo puro y probable fuera del navegador. `avance` es la barra
+     de progreso (esquema.js:barraAvanceHTML) que se pinta dentro de la celda de
+     Folio/Estado de TODAS las filas, sin agregar columnas a la tabla. */
+  const deps = { esc, completa, resumen, ultimo: ULTIMO, num,
+                 avance: (a, opciones)=>barraAvanceHTML(a, opciones) };
   /* Arma el conjunto de filas (con o sin filtro) con cuerpoHistorial(): devuelve
      { html, mapa } donde `mapa` son las partidas que coincidieron con la búsqueda. */
   const cuerpoDe = filtrado=>cuerpoHistorial(filtrado, enCaptura, terminadas, deps);
@@ -2329,6 +2393,10 @@ document.addEventListener("input",e=>{
     }
   } else return;
   const s=$("#sig"); if(s) s.disabled=!pasos[A.paso-1].ok(A);
+  /* Barra de avance EN VIVO: se actualiza aquí —y no con render()— porque un
+     repintado de #app destruiría el campo que se está escribiendo (foco, teclado
+     en móvil) y cerraría el panel del comentario del Paso 4. */
+  actualizarBarraAvance();
   /* Autoguardado: cada tecla/valor dispara (con retardo) la escritura, para que
      cerrar la pestaña nunca pierda lo capturado. */
   programarAutoguardado();
@@ -2373,6 +2441,10 @@ document.addEventListener("change", async e=>{
      autoguardado para no perder ese cambio (los campos data-f de la cabecera y
      los data-k de las partidas). En modo historial no se captura, así que se ignora. */
   if(vista === "nueva" && t && !t.dataset.go && (t.dataset.i !== undefined || t.dataset.k)){
+    /* Algunos navegadores solo emiten `change` (no `input`) al rellenar la fecha
+       con el calendario o al escribir en una celda: la barra de avance se
+       refresca aquí también para no quedarse con el porcentaje anterior. */
+    actualizarBarraAvance();
     programarAutoguardado();
   }
   /* Al salir del Paso 1 se guarda el folio SOLO: es el momento en que el usuario

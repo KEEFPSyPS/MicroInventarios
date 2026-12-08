@@ -462,11 +462,14 @@ function dispositivo(usuario, desfase) {
   let code = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8").replace(/^import [^;]+;$/gms, "");
   const fusionJS = fs.readFileSync(path.join(__dirname, "..", "fusion.js"), "utf8").replace(/^export /gm, "");
   /* Módulos puros que app.js importa (esquema, purga, reporte e historial): sin
-     `export` para que sus funciones queden en el contexto vm del dispositivo. */
+     `export` ni `import` para que sus funciones queden en el contexto vm del
+     dispositivo (historial.js y reporte.js importan de esquema.js, que aquí ya
+     está declarado en el mismo ámbito). */
   const puros = ["esquema.js", "depuracion.js", "reporte.js", "historial.js"]
     .map((f) => fs.readFileSync(path.join(__dirname, "..", f), "utf8")
       .replace(/^export /gm, "")
-      .replace(/^export\{[^}]*\};?$/gm, ""))
+      .replace(/^export\{[^}]*\};?$/gm, "")
+      .replace(/^import [^;]+;$/gm, ""))
     .join("\n");
   const proto = { value: "", textContent: "", hidden: false, disabled: false, files: [], isConnected: true,
     classList: { toggle() {}, add() {}, remove() {}, contains: () => false },

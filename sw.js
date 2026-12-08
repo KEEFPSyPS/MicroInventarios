@@ -19,7 +19,7 @@
  * index.html/styles.css/app.js produce una versión nueva automáticamente.
  * ======================================================================== */
 
-const VERSION = "h7e05e9572f61-f1336a9";
+const VERSION = "h20a15fac1852-24212fb";
 const CACHE = "microinventarios-" + VERSION;
 
 /* App shell: rutas relativas para funcionar también en subcarpetas. */

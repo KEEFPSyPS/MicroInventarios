@@ -110,6 +110,198 @@ export function tieneComentario(p) {
   return String((p && p.comentario) || "").trim().length > 0;
 }
 
+/* ===== ¿El folio está 100 % terminado? (clasificación En captura / Terminadas)
+   PROBLEMA QUE RESUELVE
+   La clasificación vivía en app.js:completa(), que solo miraba dos campos de la
+   partida (`recib` y `real`). Como `real` se calcula con sumarReal() en cuanto
+   se captura UNA de las dos divisiones del conteo, un folio suspendido en el
+   Paso 4 con `realPV` lleno y `realBR` vacío «parecía» terminado y brincaba a
+   Terminadas (con su botón PDF habilitado y entrando al PDF del día) sin haber
+   llegado nunca al Paso 5.
+   Aquí el criterio es ÚNICO, estricto y compartido por app.js (pantalla de
+   captura, PDF, Historial) y por las pruebas:
+
+     1. Paso 1: `fecha` válida (AAAA-MM-DD), `proveedor` y `folio` no vacíos.
+     2. Paso 2: al menos 1 partida y todas con `codigo`, `desc` y `fact > 0`.
+     3. Paso 3: todas con `recib` capturado y con `motivo` cuando hay diferencia.
+     4. Paso 4: todas con AMBOS conteos (`realPV` y `realBR`); `real` NO basta.
+     5. Haber llegado al Paso 5 (`paso >= ULTIMO_PASO`).
+
+   El punto 5 produce el «retroceso temporal»: si el usuario reabre un folio
+   terminado y vuelve al Paso 4 (o al 1) para corregir algo, el folio vuelve a
+   contar como En captura mientras `paso < 5`, y regresa a Terminadas en cuanto
+   vuelve al Paso 5 con todo completo. */
+
+const recortado = (v) => (v == null ? "" : String(v).trim());
+
+/* Cantidad capturada: "" / null / NaN / Infinity cuentan como NO capturado. */
+function numeroCapturado(v) {
+  if (v === "" || v == null) return null;
+  const n = Number(v);
+  return isFinite(n) ? n : null;
+}
+
+/* ¿La fecha es una fecha real en formato AAAA-MM-DD? Se comprueba en UTC para
+   que el resultado sea el mismo en cualquier zona horaria. */
+export function fechaValida(f) {
+  const s = recortado(f);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(s + "T00:00:00Z");
+  return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+/* Condición de cada paso (1..5). Son las MISMAS que usa la barra de pasos de
+   app.js, para que pantalla, Historial y pruebas no puedan discrepar. */
+export function pasoCompleto(a, n) {
+  const ps = Array.isArray(a && a.partidas) ? a.partidas : [];
+  switch (Math.trunc(Number(n) || 0)) {
+    case 1:
+      return !!(fechaValida(a && a.fecha) && recortado(a && a.proveedor) && recortado(a && a.folio));
+    case 2:
+      return ps.length > 0 && ps.every((p) => {
+        const fact = numeroCapturado(p && p.fact);
+        return !!(p && recortado(p.codigo) && recortado(p.desc) && fact != null && fact > 0);
+      });
+    case 3:
+      return ps.length > 0 && ps.every(
+        (p) => !!(p && p.recib !== "" && p.recib != null && (!hayDiferencia(p) || recortado(p.motivo)))
+      );
+    case 4:
+      /* `real` NO cuenta: se deriva de PV + BR y basta una división capturada
+         para que tenga valor. Se exigen LAS DOS. */
+      return ps.length > 0 && ps.every((p) => !!(p && p.realPV !== "" && p.realPV != null && p.realBR !== "" && p.realBR != null));
+    case ULTIMO_PASO:
+      /* El cierre del ciclo no captura nada: solo hay que HABER LLEGADO. */
+      return llegoAlUltimoPaso(a);
+    default:
+      return false;
+  }
+}
+
+/* ¿El folio está en el Paso 5 (o más allá)? Un documento viejo guardado en el
+   Paso 6 se degrada en normalizar(), pero aquí también se acepta. */
+export function llegoAlUltimoPaso(a) {
+  return (Math.trunc(Number(a && a.paso)) || 1) >= ULTIMO_PASO;
+}
+
+/* Regla ESTRICTA: el folio está terminado solo si cumple los pasos 1–4 y llegó
+   al Paso 5. Decide si aparece en «En captura» o en «Terminadas», si su botón
+   PDF se habilita y si entra al PDF del día. */
+export function folioTerminado(a) {
+  if (!a || typeof a !== "object") return false;
+  return pasoCompleto(a, 1) && pasoCompleto(a, 2) && pasoCompleto(a, 3) && pasoCompleto(a, 4) && llegoAlUltimoPaso(a);
+}
+
+/* ¿Hay algo capturado en la partida? Una fila recién abierta (todo "") no es una
+   partida: describe un folio vacío. */
+export function partidaConDatos(p) {
+  if (!p) return false;
+  return ["codigo", "desc", "fact", "recib", "realPV", "realBR", "real", "motivo", "comentario"]
+    .some((k) => recortado(p[k]) !== "");
+}
+
+/* ===== Avance del folio (0 % – 100 %) y semáforo =====
+   Cálculo GRANULAR: cada casilla obligatoria (campo de la cabecera, campo de
+   cada partida, `realPV` y `realBR` por separado) suma un punto, igual que el
+   último paso («haber llegado al cierre»). Así teclear solo PV, o la mitad de
+   las filas, mueve la barra de forma proporcional y nunca salta al 100 %.
+   CANDADO ANTI-FALSOS 100 %: el valor 100 SOLO se devuelve cuando
+   `terminado === true`; si falta cualquier casilla (o aún no se llegó al
+   Paso 5), aunque el redondeo diera 100 se topa en 99.
+   SEMÁFORO: rojo 0–49, ámbar 50–99, verde únicamente 100. */
+
+/* Color del semáforo para un porcentaje ya calculado (0..100). */
+export function colorAvance(porcentaje) {
+  const p = Number(porcentaje);
+  if (!isFinite(p) || p < 50) return "rojo";
+  if (p < 100) return "amarillo";
+  return "verde";
+}
+
+/* Casillas obligatorias de UNA partida. Se derivan de la MISMA condición que
+   exige el flujo (hayDiferencia), para que el denominador no pueda desfasarse
+   del numerador:
+     · 6 siempre  → codigo, desc, fact, recib, realPV, realBR.
+     · +1 (7)     → el motivo, que solo se exige cuando la recepción NO cuadra.
+   El comentario del Paso 4 NO se cuenta: es opcional por diseño. */
+export function casillasPartida(p) {
+  return hayDiferencia(p) ? 7 : 6;
+}
+
+/* Avance del folio. Devuelve { porcentaje, color, terminado, hechos, total }. */
+export function avanceFolio(a) {
+  const doc = a && typeof a === "object" ? a : {};
+  const ps = (Array.isArray(doc.partidas) ? doc.partidas : []).filter(partidaConDatos);
+
+  /* Cabecera (Paso 1): fecha, proveedor, folio. */
+  const cabecera = [fechaValida(doc.fecha), recortado(doc.proveedor) !== "", recortado(doc.folio) !== ""];
+  let hechos = cabecera.filter(Boolean).length;
+  let total = cabecera.length;
+
+  /* Por partida: 3 casillas del Paso 2 (codigo, desc, fact), 1 del Paso 3
+     (recib) más el motivo SOLO cuando hay diferencia, y 2 del Paso 4 (PV y BR
+     por separado).
+     IMPORTANTE: `total` cuenta EXACTAMENTE las casillas que se evalúan abajo
+     (6 sin diferencia / 7 con diferencia). Antes se sumaba 8 fijo y sobraba una
+     casilla fantasma: un folio con los pasos 1–4 capturados al 100 % se quedaba
+     en 75–83 % y saltaba de golpe al 100 % al llegar al Paso 5. Se cuentan las
+     casillas de TODAS las partidas, tengan o no captura, para que el
+     denominador no cambie mientras se llena la última fila. */
+  ps.forEach((p) => {
+    const fact = numeroCapturado(p.fact);
+    total += casillasPartida(p);
+    if (recortado(p.codigo) !== "") hechos++;
+    if (recortado(p.desc) !== "") hechos++;
+    if (fact != null && fact > 0) hechos++;
+    if (p.recib !== "" && p.recib != null) hechos++;
+    if (hayDiferencia(p) && recortado(p.motivo) !== "") hechos++;
+    if (p.realPV !== "" && p.realPV != null) hechos++;
+    if (p.realBR !== "" && p.realBR != null) hechos++;
+  });
+
+  /* Cierre del ciclo: estar en el Paso 5. */
+  total += 1;
+  if (llegoAlUltimoPaso(doc)) hechos++;
+
+  /* Sin partidas solo se puede avanzar la cabecera (3 casillas + cierre): el
+     porcentaje no se «completa» con una fila vacía. */
+  const terminado = folioTerminado(doc);
+  const crudo = total > 0 ? Math.round((hechos * 100) / total) : 0;
+  const porcentaje = terminado ? 100 : Math.min(99, Math.max(0, crudo));
+  return { porcentaje, color: colorAvance(porcentaje), terminado, hechos, total };
+}
+
+/* Texto del porcentaje para la interfaz («64 %»). */
+export function textoAvance(porcentaje) {
+  return Math.max(0, Math.min(100, Math.trunc(Number(porcentaje) || 0))) + " %";
+}
+
+/* Escapado mínimo para los textos de la barra (la etiqueta la pone quien llama,
+   nunca un dato de Firestore). historial.js tiene el suyo inyectado; este existe
+   para que el módulo sea autosuficiente. */
+function escBarra(s) {
+  return String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+/* Barra de progreso como HTML, SIN atributos style="..." inline (la CSP del
+   Hosting usa `style-src 'self'` y bloquea los estilos en atributos). El color
+   del semáforo se aplica con la clase .sem-rojo / .sem-amarillo / .sem-verde de
+   styles.css; el porcentaje se ve como texto («64 %») y también en aria-label. */
+export function barraAvanceHTML(a, opciones) {
+  const etiqueta = (opciones && opciones.etiqueta) || "Avance del folio";
+  const av = avanceFolio(a);
+  const texto = textoAvance(av.porcentaje);
+  const resumen = texto + (av.terminado ? " · terminado" : "");
+  const descripcion = `${etiqueta}: ${resumen}`;
+  return (
+    `<span class="prog" data-pct="${av.porcentaje}">` +
+    `<progress class="barra-avance sem-${av.color}" max="100" value="${av.porcentaje}" aria-label="${escBarra(descripcion)}">${texto}</progress>` +
+    `<span class="barra-pct sem-${av.color}" aria-hidden="true">${texto}</span>` +
+    `<span class="sr">${escBarra(descripcion)}</span>` +
+    `</span>`
+  );
+}
+
 /* Recorta un valor a texto de máximo `n` caracteres (sin recortar espacios
    interiores: son datos del usuario). Compartido por app.js y fusion.js para
    que el motivo/comentario que se guarda sea EXACTAMENTE el que validan las

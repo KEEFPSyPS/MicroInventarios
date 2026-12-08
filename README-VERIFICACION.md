@@ -329,6 +329,46 @@ guardarlo una vez. Las reglas solo validan que `partidas` sea una lista de 1 a 7
 elementos (no los campos individuales), así que **no exige volver a desplegar
 `firestore.rules`**.
 
+#### Clasificación En captura / Terminadas y barra de avance
+
+Un folio se considera **100 % terminado** (y por tanto pasa a **Terminadas**, habilita
+su botón **PDF** y entra al **PDF del día**) solo si cumple **todo**:
+
+1. **Paso 1** — `fecha` válida (AAAA-MM-DD), `proveedor` y `folio` no vacíos.
+2. **Paso 2** — al menos 1 partida y todas con `codigo`, `desc` y `fact > 0`.
+3. **Paso 3** — todas con `recib` capturado y con `motivo` cuando `hayDiferencia(p)`.
+4. **Paso 4** — todas con **`realPV` Y `realBR`** (el total `real` no basta, porque se
+   calcula con una sola de las dos divisiones).
+5. **Haber llegado al Paso 5** (`paso >= 5`).
+
+La regla vive una sola vez en `esquema.js` (`folioTerminado()`, `pasoCompleto()`,
+`llegoAlUltimoPaso()`) y la consumen `app.js`, `historial.js`, `reporte.js` y las
+pruebas. Consecuencias:
+
+- Un conteo **suspendido en el Paso 4** con solo `realPV` (o con todo capturado pero sin
+  avanzar al Paso 5) se queda en **En captura**, con su botón `PDF` **deshabilitado** y
+  fuera del PDF del día.
+- **Retroceso temporal**: si un folio ya estaba en Terminadas (Paso 5) y se reabre para
+  corregir algo volviendo a un paso anterior, cuenta como **En captura** mientras
+  `paso < 5` y regresa a **Terminadas** al volver al Paso 5 con todo completo.
+
+Junto a la barra de pasos 1–5 (captura) y dentro de la celda **Folio/Estado** del
+Historial se muestra una **barra de avance 0–100 %** con semáforo
+(`esquema.js:avanceFolio()` / `barraAvanceHTML()`):
+
+- **Cálculo granular**: cada casilla obligatoria suma un punto (campos de la cabecera,
+  campos de cada partida, `realPV` y `realBR` por separado y el cierre en el Paso 5),
+  así capturar solo PV o parte de las filas mueve la barra de forma proporcional.
+- **Candado anti-falsos 100 %**: `100` **solo** se devuelve cuando `terminado === true`;
+  si falta cualquier casilla (o aún no se llegó al Paso 5) el valor se topa en **`99`**.
+- **Semáforo**: **rojo** 0–49 %, **ámbar** 50–99 %, **verde** únicamente 100 %.
+- Se construye con `<progress class="barra-avance sem-…" value="…" max="100">` y clases de
+  `styles.css`: **nunca** con `style="…"` inline, porque la CSP del Hosting usa
+  `style-src 'self'` sin `'unsafe-inline'`. El porcentaje se muestra como texto visible y
+  en `aria-label`. En la captura se refresca **en vivo** desde `input`/`change` sin
+  re-renderizar `#app.innerHTML` (no se pierde el foco ni se cierra el panel del Paso 4).
+
+
 **Importante:** la migración (incluido el conteo por división) y el autoguardado
 **no exigen volver a desplegar `firestore.rules`**. Solo la eliminación histórica
 del paso de SICAR requirió un despliegue de reglas (`firebase deploy --only

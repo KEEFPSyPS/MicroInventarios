@@ -31,9 +31,16 @@ let APP = fs.readFileSync(path.join(RAIZ, "app.js"), "utf8");
 });
 /* Módulos puros que app.js importa: se inyectan sin `export` para que sus
    funciones queden en el mismo contexto vm (igual que fusion.js y busqueda.js).
-   Sin ellos, app.js falla con "TOPES is not defined". */
+   Sin ellos, app.js falla con "TOPES is not defined".
+   También se quitan los `import`: historial.js y reporte.js importan
+   folioTerminado/barraAvanceHTML de esquema.js, que en el sandbox ya está
+   declarado en el mismo ámbito (un `import` suelto rompería el script con
+   «Cannot use import statement outside a module»). */
 const sinExports = (archivo) =>
-  fs.readFileSync(archivo, "utf8").replace(/^export /gm, "").replace(/^export\{[^}]*\};?$/gm, "");
+  fs.readFileSync(archivo, "utf8")
+    .replace(/^export /gm, "")
+    .replace(/^export\{[^}]*\};?$/gm, "")
+    .replace(/^import [^;]+;$/gm, "");
 const ESQUEMA = sinExports("esquema.js");
 const DEPURACION = sinExports("depuracion.js");
 const REPORTE = sinExports("reporte.js");

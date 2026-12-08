@@ -27,9 +27,14 @@ let APP = fs.readFileSync(path.join(RAIZ, "app.js"), "utf8");
   APP = APP.replace(m[0], "");
 });
 /* Módulos puros que app.js importa: se inyectan sin `export` (igual que
-   fusion.js) para que sus funciones queden en el contexto vm. */
+   fusion.js) para que sus funciones queden en el contexto vm. Se quitan también
+   los `import` (historial.js y reporte.js importan de esquema.js, que aquí ya
+   está en el mismo ámbito). */
 const sinExports = (archivo) =>
-  fs.readFileSync(path.join(RAIZ, archivo), "utf8").replace(/^export /gm, "").replace(/^export\{[^}]*\};?$/gm, "");
+  fs.readFileSync(path.join(RAIZ, archivo), "utf8")
+    .replace(/^export /gm, "")
+    .replace(/^export\{[^}]*\};?$/gm, "")
+    .replace(/^import [^;]+;$/gm, "");
 const ESQUEMA = sinExports("esquema.js");
 const DEPURACION = sinExports("depuracion.js");
 const REPORTE = sinExports("reporte.js");

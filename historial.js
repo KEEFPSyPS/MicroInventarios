@@ -4,8 +4,8 @@
  * Extraído de app.js (auditoría 2026-10-17, R5, punto 3) para que el HTML del
  * historial tenga pruebas unitarias sin navegador. NO toca Firestore ni el DOM
  * compartido: recibe la lista, las piezas que viven en app.js (esc, completa,
- * resumen, ULTIMO, hoy) y lo que debe pintar (texto del buscador, aviso), y
- * devuelve cadenas de HTML.
+ * resumen, ULTIMO, hoy, avance) y lo que debe pintar (texto del buscador,
+ * aviso), y devuelve cadenas de HTML.
  *
  * Reglas de seguridad que se conservan de app.js:
  *   · TODO dato de Firestore pasa por `esc()` antes de entrar al HTML (los
@@ -14,9 +14,24 @@
  *   · Las filas se arman en try/catch: un documento viejo con un campo
  *     faltante solo rompe su propia fila, nunca la tabla completa.
  * ======================================================================== */
+import { barraAvanceHTML } from "./esquema.js";
+
+/* Barra de progreso de una fila. Se inyecta desde app.js (`deps.avance`) para
+   que el módulo siga siendo puro y probable sin navegador; si no se inyecta, se
+   usa la implementación de esquema.js. El HTML NO lleva style="..." inline
+   (CSP style-src 'self'): el color del semáforo va en la clase .sem-*. */
+function barra(a, deps, terminada) {
+  const fn = deps && typeof deps.avance === "function" ? deps.avance : barraAvanceHTML;
+  try {
+    return fn(a, { etiqueta: terminada ? "Avance del folio terminado" : "Avance del folio en captura" });
+  } catch {
+    /* Una fila rota no debe romper la tabla: sin barra, el resto se pinta. */
+    return "";
+  }
+}
 
 /* Filas de la tabla. `deps` trae las funciones de app.js:
-     { esc, completa, resumen, ultimo, num }  */
+     { esc, completa, resumen, ultimo, num, avance? }  */
 export function filasHistorial(arr, deps, mapaPartidas) {
   const { esc, completa, resumen, ultimo, num } = deps;
   return (Array.isArray(arr) ? arr : [])
@@ -26,9 +41,12 @@ export function filasHistorial(arr, deps, mapaPartidas) {
         const r = resumen([a]);
         const paso = Math.min(ultimo, Math.max(1, num(a.paso) || 1));
         const terminada = completa(a);
+        /* La barra vive DENTRO de la celda de Folio/Estado —junto al folio y a la
+           etiqueta de estado— para no agregar una columna nueva: así la tabla no
+           se ensancha ni se rompe en móviles. */
         html =
           `<tr><td>${esc(a.fecha)}</td><td>${esc(a.email || a.encargado || "")}</td>` +
-          `<td>${esc(a.folio)}${terminada ? "" : `<span class="avance">En captura · Paso ${paso}</span>`}</td>` +
+          `<td><div class="celda-folio">${esc(a.folio)}${terminada ? `<span class="avance avance-fin">Terminada</span>` : `<span class="avance">En captura · Paso ${paso}</span>`}${barra(a, deps, terminada)}</div></td>` +
           `<td>${esc(a.proveedor)}</td><td class="n">${terminada ? r.hall : "—"}</td>` +
           `<td class="row"><button class="btn ${terminada ? "sec" : ""}" data-open="${esc(a.id)}">${terminada ? "Abrir" : "Reanudar"}</button>` +
           `<button class="btn sec" data-pdf="${esc(a.id)}" ${terminada ? "" : "disabled"}>PDF</button>` +

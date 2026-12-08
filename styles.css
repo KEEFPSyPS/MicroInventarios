@@ -38,6 +38,50 @@ th{font-size:13px;color:var(--mut);font-weight:600;background:var(--acc2)}
 td input{margin:0;padding:7px 8px}
 td.n,th.n{text-align:right;width:110px}
 .avance{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:10px;background:var(--acc2);color:var(--acc);font-size:12px;font-weight:600;white-space:nowrap}
+.avance-fin{background:var(--okbg);color:var(--ok)}
+/* ===== Barra de avance (0 % – 100 %) con semáforo =====
+   Se construye con <progress> y clases .sem-rojo / .sem-amarillo / .sem-verde:
+   NUNCA con atributos style="..." inline, porque la CSP del Hosting usa
+   style-src 'self' (sin 'unsafe-inline') y el navegador los bloquearía.
+   Colores de semáforo con contraste suficiente sobre blanco:
+     rojo #b3391b · ámbar #8a5a00 · verde #2a7a4b (los mismos del tema). */
+.prog{display:inline-flex;align-items:center;gap:6px;vertical-align:middle}
+/* OJO: la medida va en em (no en px) para que la barra siga viéndose dentro de
+   la celda de Folio del Historial en móvil, donde la tabla se desplaza. */
+.barra-avance{-webkit-appearance:none;appearance:none;width:6.5em;min-width:66px;height:.6em;
+              border:1px solid var(--line);border-radius:6px;background:#e4e9ee;
+              overflow:hidden;flex:0 0 auto}
+.barra-avance::-webkit-progress-bar{background:#e4e9ee;border-radius:6px}
+.barra-avance::-webkit-progress-value{border-radius:6px;transition:width .2s ease}
+.barra-avance::-moz-progress-bar{border-radius:6px}
+.barra-avance.sem-rojo::-webkit-progress-value{background:#b3391b}
+.barra-avance.sem-rojo::-moz-progress-bar{background:#b3391b}
+.barra-avance.sem-amarillo::-webkit-progress-value{background:#c8871a}
+.barra-avance.sem-amarillo::-moz-progress-bar{background:#c8871a}
+.barra-avance.sem-verde::-webkit-progress-value{background:#2a7a4b}
+.barra-avance.sem-verde::-moz-progress-bar{background:#2a7a4b}
+.barra-pct{font:700 12px Barlow,Arial,sans-serif;white-space:nowrap;font-variant-numeric:tabular-nums}
+.barra-pct.sem-rojo{color:#b3391b}
+.barra-pct.sem-amarillo{color:#8a5a00}
+.barra-pct.sem-verde{color:#2a7a4b}
+/* Celda de Folio/Estado del Historial: folio, etiqueta de estado y, debajo, la
+   barra de avance. Sin columna nueva, así la tabla no se ensancha en móvil. */
+.celda-folio{display:flex;flex-direction:column;gap:2px;align-items:flex-start}
+.celda-folio .avance{margin-left:0}
+/* Barra de avance junto a la barra de pasos 1–5 de la pantalla de captura. */
+.barra-pasos{margin-bottom:16px}
+.barra-pasos .steps{margin-bottom:0}
+.prog-paso{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;
+           padding:6px 12px;border:1px solid var(--line);border-top:0;background:var(--card);
+           border-radius:0 0 4px 4px;font:500 13px Barlow,Arial,sans-serif;color:var(--mut)}
+.prog-paso .barra-avance{width:11em;height:.75em}
+.prog-paso .barra-pct{font-size:13px}
+@media (max-width:820px){
+  /* En móvil la barra del historial se acorta para no empujar la tabla. */
+  .barra-avance{width:5em;min-width:54px}
+  .prog-paso .barra-avance{width:7em;height:.7em}
+}
+@media print{.prog,.prog-paso{display:none!important}}
 /* Diálogo propio (no confirm()): al abrir otro folio hay TRES caminos posibles
    (guardar y empezar otro, retomar el pendiente, cancelar) y el texto necesita
    formato para explicar dónde queda cada folio. */

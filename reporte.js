@@ -15,6 +15,10 @@
  *   líneas de firma · numeración de páginas al pie.
  * ======================================================================== */
 
+/* El criterio de «folio terminado» (pasos 1–4 + haber llegado al Paso 5) vive en
+   esquema.js y lo comparten app.js, el Historial, el PDF y las pruebas. */
+import { folioTerminado } from "./esquema.js";
+
 /* Estilos de jsPDF para no repetir números mágicos en cada llamada. */
 const M = 40;                      /* margen */
 const COLOR_TINTA = [27, 36, 48];
@@ -22,12 +26,15 @@ const COLOR_CABECERA_TABLA = [31, 92, 122];
 const COLOR_HALLAZGO = [251, 234, 229];
 const COLOR_PIE = [93, 107, 120];
 
-/* ¿La auditoría se puede reportar? Solo las COMPLETAS: un documento a medias
-   produciría un PDF con cifras engañosas. Se replica `completa()` de app.js
-   (recib y real capturados en todas las partidas) sin depender de ella. */
+/* ¿La auditoría se puede reportar? Solo las TERMINADAS: un documento a medias
+   produciría un PDF con cifras engañosas.
+   El criterio es el MISMO que el resto de la app (`folioTerminado` de
+   esquema.js): pasos 1–4 completos y haber llegado al Paso 5. Antes se replicaba
+   aquí `completa()` mirando solo `recib` y `real`, y como `real` se calcula con
+   una sola de las dos divisiones del conteo, un folio suspendido en el Paso 4
+   con `realPV` y sin `realBR` se colaba en el PDF del día. */
 export function completaParaReporte(a) {
-  const ps = Array.isArray(a && a.partidas) ? a.partidas : [];
-  return ps.length > 0 && ps.every((p) => p && p.recib !== "" && p.real !== "");
+  return folioTerminado(a);
 }
 
 /* Signo explícito para las diferencias (+2 / -1 / 0). */

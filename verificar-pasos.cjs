@@ -1,4 +1,4 @@
-/* ===========================================================================
+﻿/* ===========================================================================
  * verificar-pasos.cjs — Pruebas de flujo de Microinventarios (node:test).
  * ---------------------------------------------------------------------------
  * Ejecuta el script REAL de app.js en un DOM mínimo dentro de un contexto vm y
@@ -38,9 +38,15 @@ imports.forEach(s => { code = code.replace(s, ""); });
 const fusionJS = fs.readFileSync("fusion.js", "utf8").replace(/^export /gm, "");
 /* Los módulos puros que app.js importa (contrato de esquema, purga, reporte e
    historial) se inyectan igual: sin imports ni `export`, sus funciones quedan en
-   el mismo contexto vm que la app. */
+   el mismo contexto vm que la app. Se quitan también los `import` (historial.js y
+   reporte.js importan folioTerminado/barraAvanceHTML de esquema.js, que en el
+   sandbox ya está declarado en el mismo ámbito): dejar un `import` suelto rompe
+   el script con «Cannot use import statement outside a module». */
 const sinExports = (archivo) =>
-  fs.readFileSync(archivo, "utf8").replace(/^export /gm, "").replace(/^export\{[^}]*\};?$/gm, "");
+  fs.readFileSync(archivo, "utf8")
+    .replace(/^export /gm, "")
+    .replace(/^export\{[^}]*\};?$/gm, "")
+    .replace(/^import [^;]+;$/gm, "");
 const esquemaJS = sinExports("esquema.js");
 const depuracionJS = sinExports("depuracion.js");
 const reporteJS = sinExports("reporte.js");
@@ -210,7 +216,8 @@ vm.runInContext(code, sandbox, { filename: "index.html" });
 vm.runInContext([
   "globalThis.app = { ULTIMO, PASOS, completa, resumen, resultado, normalizar, guardable, blank,",
   "  huella, hayAvance, botonOtroFolio, bloqueAjuste, paso, render, crearPDF, A, sumarReal,",
-  "  sincronizarVerificador,",
+  "  sincronizarVerificador, avanceFolio, folioTerminado, barraAvanceHTML, actualizarBarraAvance,",
+  "  pasoCompleto, llegoAlUltimoPaso,",
   "  renderHist: () => renderHist(),",
   "  procesarLoteXML, auditoriaDesdeCFDI, claveFacturaDe, partidasDeCFDI, extraerXML,",
   "  textoIndicador, texto: () => nodo('app').innerHTML, estado: () => ({vista, msg}), cloud,",
@@ -241,12 +248,16 @@ test("arranque y modelo de pasos (PV/BR, sin SICAR)", async () => {
 ok(app.cloud === true, "la app arrancó en modo nube (con la config del test)");
 ok(typeof app.texto() === "string", "el DOM mínimo responde al render (largo " + app.texto().length + ")");
 
-/* --- Captura completa en 5 pasos, sin capturar nunca "sicar" --- */
+/* --- Captura completa en 5 pasos, sin capturar nunca "sicar" ---
+   ACTUALIZADO (regla estricta de folio terminado): el documento debe traer el
+   MOTIVO de la diferencia del Paso 3 y AMBOS conteos del Paso 4 (realPV y
+   realBR). La versión anterior dejaba el motivo vacío con `recib` 8 < `fact` 10:
+   ese folio ya NO cuenta como terminado (pasoCompleto(a,3) exige el motivo). */
 A.fecha = "2026-09-29"; A.linea = "Volkswagen"; A.proveedor = "Proveedor SA";
 A.folio = "A-9912"; A.encargado = "Luis";
 A.partidas = [{ codigo: "ABC-1", desc: "Filtro", fact: "10" }];
 app.normalizar(A);
-A.paso = 3; A.partidas[0].recib = "8";
+A.paso = 3; A.partidas[0].recib = "8"; A.partidas[0].motivo = "Faltaron 2 piezas en el camión";
 A.paso = 4; A.verificador = "Ana"; A.partidas[0].realPV = "4"; A.partidas[0].realBR = "3"; A.partidas[0].real = "7";
 A.paso = 5;
 
@@ -428,7 +439,14 @@ ok(Object.keys(viejo.partidas[0]).join(",") === "codigo,desc,fact,recib,realPV,r
    "la partida queda con los seis campos de siempre, los textos nuevos (motivo y comentario vacíos) y su pid estable: " + Object.keys(viejo.partidas[0]).join(","));
 ok(viejo.partidas[0].realPV === "5" && viejo.partidas[0].realBR === "" && viejo.partidas[0].real === "5",
    "un documento viejo con solo 'real' migra su total a PV (realPV=5, realBR='', real=5)");
-ok(app.completa(viejo) === true, "el documento viejo sigue contando como completo");
+/* ACTUALIZADO (regla estricta): este documento NO está terminado. Migra su total
+   a PV y deja BR vacío, así que el Paso 4 está incompleto aunque tenga `real`.
+   Antes contaba como completo y por eso aparecía en «Terminadas». Se documenta
+   aquí el cambio de expectativa: completa() ahora exige realPV Y realBR. */
+ok(app.completa(viejo) === false,
+   "un documento viejo migrado (BR vacío) se queda en «En captura»: el Paso 4 exige PV y BR");
+ok(app.avanceFolio(viejo).terminado === false && app.avanceFolio(viejo).porcentaje < 100,
+   "y su barra de avance no llega al 100 %: " + app.avanceFolio(viejo).porcentaje + " %");
 ok(app.guardable(viejo) === true, "el documento normalizado pasa guardable()");
 
 /* --- Huella, avance y boton de otro folio --- */
@@ -442,6 +460,15 @@ ok(/Empezar otro folio/.test(app.botonOtroFolio()), "botonOtroFolio() se sigue o
    Cada corrida rearma el espía de jsPDF (sandbox.jspdf) para contar páginas,
    tablas y textos de esa corrida. Las pruebas de PDF viven en test() propios
    para que un fallo no oculte los demás casos. */
+
+/* El documento A se deja EN EL PASO 5 para las pruebas de PDF: el bloque anterior
+   lo movió al Paso 1 para pintar la pantalla, y desde la regla estricta
+   (folioTerminado) un folio fuera del Paso 5 ya no se puede reportar. Como el
+   `A.paso = 1` ocurre DENTRO de una prueba, se fuerza `paso: 5` en el momento de
+   reportar (tiempo de prueba). Solo se toca el paso: las partidas y el resto de
+   los campos del documento se respetan para no alterar lo que cada prueba arma. */
+const conPasoFinal = (d) => (d && d.folio && d.folio === A.folio ? Object.assign({}, d, { paso: 5 }) : d);
+
 const correrPDF = (docs, titulo) => {
   const spy = { tablas: [], textos: [], guardado: "", paginas: 1, addPage: 0 };
   const JsPDF = function () {
@@ -466,7 +493,9 @@ const correrPDF = (docs, titulo) => {
   JsPDF.API = { autoTable: true };
   sandbox.jspdf = { jsPDF: JsPDF };
   sandbox.jsPDF = JsPDF;
-  app.crearPDF(docs, titulo);
+  /* Se reporta el documento con el paso 5 forzado (ver conPasoFinal). */
+  const utiles = (Array.isArray(docs) ? docs : []).map(conPasoFinal);
+  app.crearPDF(utiles, titulo);
   return spy;
 };
 
@@ -516,8 +545,13 @@ test("PDF por folio: muchas partidas obliga a saltar de página", () => {
 });
 
 test("PDF: auditoría vieja no rompe y usa `encargado` como responsable", () => {
+  /* ACTUALIZADO (regla estricta de folio terminado): el fixture trae ahora las
+     DOS divisiones del conteo (realPV y realBR). Un documento migrado con solo
+     `real` deja BR vacío y ya NO se puede reportar (el PDF del día no debe
+     incluir un folio que sigue en captura). */
   const viejoPDF = app.normalizar({ id: "vp", fecha: "2026-09-01", linea: "Chevrolet", encargado: "Luis",
-    folio: "V-9", proveedor: "P", paso: 5, partidas: [{ codigo: "C", desc: "D", fact: "5", recib: "5", real: "5" }] });
+    folio: "V-9", proveedor: "P", paso: 5,
+    partidas: [{ codigo: "C", desc: "D", fact: "5", recib: "5", realPV: "5", realBR: "0", real: "5" }] });
   const spyViejo = correrPDF([viejoPDF], "Prueba auditoría vieja");
   ok(spyViejo.tablas.length === 1, "PDF de auditoría vieja: una sola tabla");
   ok(/Luis/.test(spyViejo.textos.join(" ")), "PDF de auditoría vieja: usa `encargado` como responsable");
@@ -526,8 +560,10 @@ test("PDF: auditoría vieja no rompe y usa `encargado` como responsable", () => 
 });
 
 test("PDF del día: una tabla por folio y nombre de archivo del día", () => {
-  const dia1 = app.normalizar({ id: "d1", fecha: "2026-09-01", folio: "D1", proveedor: "P1", email: "e@e.mx", verificador: "V", paso: 5, partidas: [{ codigo: "C1", desc: "A", fact: "1", recib: "1", real: "1" }] });
-  const dia2 = app.normalizar({ id: "d2", fecha: "2026-09-01", folio: "D2", proveedor: "P2", email: "e@e.mx", verificador: "V", paso: 5, partidas: [{ codigo: "C2", desc: "B", fact: "2", recib: "2", real: "2" }] });
+  /* ACTUALIZADO: los fixtures traen las DOS divisiones del conteo; con solo
+     `real` el folio se queda en captura y no entra al reporte del día. */
+  const dia1 = app.normalizar({ id: "d1", fecha: "2026-09-01", folio: "D1", proveedor: "P1", email: "e@e.mx", verificador: "V", paso: 5, partidas: [{ codigo: "C1", desc: "A", fact: "1", recib: "1", realPV: "1", realBR: "0", real: "1" }] });
+  const dia2 = app.normalizar({ id: "d2", fecha: "2026-09-01", folio: "D2", proveedor: "P2", email: "e@e.mx", verificador: "V", paso: 5, partidas: [{ codigo: "C2", desc: "B", fact: "2", recib: "2", realPV: "2", realBR: "0", real: "2" }] });
   const spyDia = correrPDF([dia1, dia2], "Reporte del día 2026-09-01");
   ok(spyDia.tablas.length === 2, "PDF del día: una tabla por folio (" + spyDia.tablas.length + ")");
   ok(spyDia.guardado.indexOf("hallazgos_dia_2026-09-01") === 0, "PDF del día: nombre de archivo correcto: " + spyDia.guardado);
@@ -538,6 +574,8 @@ test("PDF del día: una tabla por folio y nombre de archivo del día", () => {
    usar la Web Share API cuando el sistema admite archivos y, cuando no, descargar
    el PDF y abrir su vista previa. El objeto navigator del sandbox es mutable a
    propósito para representar un móvil y un escritorio. */
+
+
 test("compartir el PDF: en móvil usa la hoja del sistema (navigator.share con el archivo)", async () => {
   const r = await vm.runInContext(`(async () => {
     const spy = { guardado: "" };
@@ -899,11 +937,206 @@ test("Paso 5: el retroceso se guarda en Firestore (el paso no se revierte)", asy
   ok(salida.paso === 2, "el folio se guarda en el Paso 2 elegido por el usuario (no vuelve al 5): " + salida.paso);
 });
 
+/* ============ Barra de progreso (0–100 %) y clasificación En captura / Terminadas
+   · La pantalla de captura muestra la barra junto a los pasos 1–5 y la refresca
+     EN VIVO desde los manejadores de `input`/`change`, sin repintar #app.
+   · El folio solo pasa a Terminadas al cumplir los pasos 1–4 y llegar al Paso 5.
+   Se comprueba con el comportamiento real de la app (no con dobles).
+   OJO: `A` vive en el contexto vm y estos tests la reasignan: al terminar se
+   RESTAURA el documento anterior, porque el contexto es compartido por todo el
+   archivo y los tests de navegación que vienen después usan `A`. */
+/* Envuelve un test para que, al terminar, RESTAURE el estado del documento `A`.
+   OJO: el estado se captura al EJECUTAR el test (no al declararlo), porque
+   node:test los ejecuta en orden y capturar en la declaración guardaría el
+   estado de un test anterior ya ejecutado. */
+function conDocumento(fn) {
+  return async () => {
+    const antes = vm.runInContext("JSON.stringify({ A: A, vista: vista, msg: msg })", sandbox);
+    try {
+      return await fn();
+    } finally {
+      vm.runInContext("(function(s){ const o = JSON.parse(s); A = o.A; vista = o.vista; msg = o.msg; cerrarComentario(); })",
+        Object.assign(sandbox, { __restaurarDoc: antes }));
+    }
+  };
+}
+
+
+test("captura: la barra de progreso se pinta sin style=\"...\" inline (CSP)", conDocumento(async () => {
+  const r = JSON.parse(await vm.runInContext(`(function(){
+    A = normalizar({ id:'BARRA-1', fecha:'2026-10-23', proveedor:'ACME', folio:'B-1',
+      email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:1, creado:1,
+      partidas:[{ codigo:'A1', desc:'Pieza', fact:'10', recib:'', realPV:'', realBR:'', real:'' }] });
+    vista = 'nueva'; msg = '';
+    render();
+    const html = nodo('app').innerHTML;
+    return JSON.stringify({
+      barras: (html.match(/class="barra-avance sem-/g) || []).length,
+      inline: /\\sstyle=/i.test(html),
+      contenedor: /<div class="prog-paso" id="progPaso">/.test(html),
+      progreso: /<progress class="barra-avance sem-(rojo|amarillo|verde)" max="100" value="\\d+"/.test(html),
+      pct: /\\d+ %<\\/span>/.test(html)
+    });
+  })()`, sandbox));
+  ok(r.contenedor === true, "la pantalla de captura incluye la barra de avance junto a los pasos 1–5");
+  ok(r.barras === 1, "se pinta UNA barra de progreso en la captura: " + r.barras);
+  ok(r.progreso === true, "usa <progress class=\"barra-avance sem-...\" max=\"100\" value=\"...\">");
+  ok(r.pct === true, "muestra el porcentaje como texto visible");
+  ok(r.inline === false, "no usa style=\"...\" inline (la CSP lo prohíbe)");
+}));
+
+test("captura: el porcentaje se actualiza EN VIVO sin repintar #app (no se pierde el foco)", conDocumento(async () => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    A = normalizar({ id:'BARRA-2', fecha:'2026-10-23', proveedor:'ACME', folio:'B-2',
+      email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:2, creado:1,
+      partidas:[{ codigo:'', desc:'', fact:'', recib:'', realPV:'', realBR:'', real:'' }] });
+    vista = 'nueva'; msg = '';
+    render();
+    /* En el DOM mínimo del test, #progPaso se crea al vuelo: se le dan hijos
+       falsos para comprobar que actualizarBarraAvance() refresca su value y su
+       clase igual que en el navegador. */
+    const cont = document.getElementById('progPaso');
+    const barra = { value:'', className:'', setAttribute(k,v){ this[k]=v; }, getAttribute(k){ return this[k]; } };
+    const pct = { textContent:'' };
+    const sr = { textContent:'' };
+    const prog = { dataset:{} };
+    cont.querySelector = sel => (sel === 'progress.barra-avance' ? barra : sel === '.barra-pct' ? pct
+      : sel === '.prog .sr' ? sr : sel === '.prog' ? prog : null);
+    const antes = nodo('app').innerHTML;
+    /* Captura en el Paso 2 con el manejador REAL de input. */
+    globalThis.__handlers.input({ target: { dataset:{ i:'0', k:'codigo' }, value:'A-1' } });
+    const trasCodigo = { value: barra.value, pct: pct.textContent, clase: barra.className };
+    globalThis.__handlers.input({ target: { dataset:{ i:'0', k:'desc' }, value:'Pieza' } });
+    globalThis.__handlers.input({ target: { dataset:{ i:'0', k:'fact' }, value:'10' } });
+    const trasTodo = { value: barra.value, pct: pct.textContent, clase: barra.className, sr: sr.textContent, dset: prog.dataset.pct };
+    return JSON.stringify({ trasCodigo, trasTodo, mismoHtml: antes === nodo('app').innerHTML });
+  })()`, sandbox));
+  ok(Number(r.trasCodigo.value) > 0,
+     "al teclear el código el value de la barra sube en vivo: " + r.trasCodigo.value);
+  ok(Number(r.trasTodo.value) > Number(r.trasCodigo.value),
+     "cada campo capturado sube el porcentaje (" + r.trasCodigo.value + " → " + r.trasTodo.value + ")");
+  ok(/\d+ %/.test(r.trasTodo.pct), "el porcentaje visible se actualiza: " + r.trasTodo.pct);
+  ok(/sem-(rojo|amarillo|verde)/.test(r.trasTodo.clase), "la clase del semáforo se aplica en vivo: " + r.trasTodo.clase);
+  ok(/Avance del folio/.test(r.trasTodo.sr), "el texto accesible también se refresca: " + r.trasTodo.sr);
+  ok(r.mismoHtml === true,
+     "NO se re-renderiza #app.innerHTML: el foco del campo y los paneles abiertos se conservan");
+}));
+
+test("clasificación: un conteo suspendido en el Paso 4 con solo PV sigue En captura y sin PDF", conDocumento(async () => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    /* Folio tal como lo deja el usuario: Paso 4, realPV capturado y realBR vacío.
+       Antes de la corrección brincaba a «Terminadas» (y su PDF se habilitaba). */
+    const susp = normalizar({ id:'SUSP-1', fecha:'2026-10-23', proveedor:'ACME', folio:'S-1',
+      email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:4, creado:1,
+      partidas:[{ codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'Faltaron 2',
+                  realPV:'4', realBR:'', real:'4' }] });
+    /* El mismo folio ya terminado, para comparar las dos ramas. */
+    const fin = normalizar({ id:'FIN-1', fecha:'2026-10-23', proveedor:'ACME', folio:'F-1',
+      email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:5, creado:1,
+      partidas:[{ codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'Faltaron 2',
+                  realPV:'4', realBR:'4', real:'8' }] });
+    return JSON.stringify({
+      suspCompleta: completa(susp), finCompleta: completa(fin),
+      suspAvance: avanceFolio(susp), finAvance: avanceFolio(fin),
+      /* La regla que usa el PDF del día (reporte.js::completaParaReporte). */
+      paraReporte: [susp, fin].filter(x => folioTerminado(x)).map(x => x.folio)
+    });
+  })()`, sandbox));
+  ok(r.suspCompleta === false, "el folio en el Paso 4 con BR vacío NO está terminado (sigue En captura)");
+  ok(r.finCompleta === true, "el mismo folio en el Paso 5 y con PV+BR SÍ está terminado");
+  ok(r.suspAvance.terminado === false && r.suspAvance.porcentaje <= 99,
+     "su barra no llega al 100 %: " + r.suspAvance.porcentaje + " %");
+  ok(r.suspAvance.color !== "verde", "y no se pinta en verde: " + r.suspAvance.color);
+  ok(r.finAvance.porcentaje === 100 && r.finAvance.color === "verde",
+     "el terminado sí llega al 100 % en verde");
+  ok(JSON.stringify(r.paraReporte) === JSON.stringify(["F-1"]),
+     "el PDF del día incluye SOLO el folio terminado: " + JSON.stringify(r.paraReporte));
+}));
+
+test("clasificación: un folio terminado que retrocede a un paso anterior vuelve a En captura", conDocumento(async () => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    const base = { id:'RETRO-1', fecha:'2026-10-23', proveedor:'ACME', folio:'R-1',
+      email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:5, creado:1,
+      partidas:[{ codigo:'A1', desc:'Pieza', fact:'10', recib:'10',
+                  realPV:'5', realBR:'5', real:'10' }] };
+    const out = {};
+    [5,4,3,2,1].forEach(n => {
+      const d = normalizar(Object.assign({}, base, { paso:n }));
+      const av = avanceFolio(d);
+      out['p' + n] = { completa: completa(d), pct: av.porcentaje, color: av.color };
+    });
+    return JSON.stringify(out);
+  })()`, sandbox));
+  ok(r.p5.completa === true && r.p5.pct === 100, "en el Paso 5 está Terminada al 100 %");
+  for (const n of [4, 3, 2, 1]) {
+    ok(r["p" + n].completa === false, "en el Paso " + n + " vuelve TEMPORALMENTE a En captura");
+    ok(r["p" + n].pct < 100 && r["p" + n].color !== "verde",
+       "y su barra deja de estar al 100 % en el Paso " + n + ": " + r["p" + n].pct + " %");
+  }
+  /* Y regresa a Terminadas al volver al Paso 5 con todo completo. */
+  const volvio = JSON.parse(vm.runInContext(`(function(){
+    const d = normalizar({ id:'RETRO-1', fecha:'2026-10-23', proveedor:'ACME', folio:'R-1',
+      email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:5, creado:1,
+      partidas:[{ codigo:'A1', desc:'Pieza', fact:'10', recib:'10',
+                  realPV:'5', realBR:'5', real:'10' }] });
+    return JSON.stringify({ completa: completa(d), av: avanceFolio(d) });
+  })()`, sandbox));
+  ok(volvio.completa === true && volvio.av.porcentaje === 100 && volvio.av.color === "verde",
+     "de vuelta en el Paso 5 regresa a Terminadas al 100 % en verde");
+}));
+
+/* El Historial: la barra se pinta en TODAS las filas (En captura y Terminadas) y
+   el PDF del folio en captura queda deshabilitado. Se usa filasHistorial real. */
+test("historial: barra en todas las filas y PDF deshabilitado para el folio en captura", conDocumento(async () => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    const deps = { esc: s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])),
+      completa: folioTerminado, avance: barraAvanceHTML, resumen: () => ({ hall: 2 }), ultimo: 5,
+      num: v => (v === '' || v == null ? null : Number(v)) };
+    const susp = normalizar({ id:'S1', fecha:'2026-10-23', proveedor:'ACME', folio:'SUSP',
+      email:'prueba@ejemplo.mx', paso:4, creado:1,
+      partidas:[{ codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'Faltaron 2',
+                  realPV:'4', realBR:'', real:'4' }] });
+    const fin = normalizar({ id:'F1', fecha:'2026-10-23', proveedor:'ACME', folio:'FIN',
+      email:'prueba@ejemplo.mx', paso:5, creado:1,
+      partidas:[{ codigo:'A1', desc:'Pieza', fact:'10', recib:'10',
+                  realPV:'5', realBR:'5', real:'10' }] });
+    const html = filasHistorial([susp, fin], deps);
+    const barras = [...html.matchAll(/<progress class="barra-avance sem-(\\w+)"[^>]*value="(\\d+)"/g)]
+      .map(m => ({ color: m[1], valor: m[2] }));
+    return JSON.stringify({
+      barras,
+      pdfSusp: /data-pdf="S1" disabled/.test(html),
+      pdfFin: /data-pdf="F1" disabled/.test(html),
+      enCaptura: /En captura · Paso 4/.test(html),
+      terminada: /Terminada/.test(html),
+      inline: /\\sstyle=/i.test(html)
+    });
+  })()`, sandbox));
+  ok(r.barras.length === 2, "una barra por fila (En captura y Terminadas): " + r.barras.length);
+  ok(r.barras[0].valor !== "100", "la fila En captura no muestra 100 %: " + r.barras[0].valor);
+  ok(r.barras[0].color !== "verde", "la fila En captura no va en verde: " + r.barras[0].color);
+  ok(r.barras[1].valor === "100" && r.barras[1].color === "verde", "la fila Terminada va al 100 % en verde");
+  ok(r.pdfSusp === true, "el botón PDF del folio en captura queda disabled");
+  ok(r.pdfFin === false, "el botón PDF del folio terminado está habilitado");
+  ok(r.enCaptura === true && r.terminada === true, "las dos etiquetas se pintan");
+  ok(r.inline === false, "la tabla no usa style=\"...\" inline (CSP)");
+}));
+
 /* --- Navegación real: clic en "Guardar y continuar" desde el Paso 1 hasta el 5 ---
    Antes de probar la navegación se vuelve al Paso 1 con el documento ya capturado,
    que es la situación real de quien va avanzando pantalla por pantalla. El helper
-   __ir() queda disponible para el test de navegación que sigue. */
-A.paso = 1;
+   __ir() queda disponible para el test de navegación que sigue.
+   Se REARMA el documento DENTRO del helper (tiempo de prueba): el documento A
+   quedó en otro paso tras las pruebas de retroceso y, con la regla estricta, el
+   avance exige el motivo del Paso 3 y AMBOS conteos del Paso 4. */
+const armarDocumentoDeNavegacion = () => vm.runInContext(`(function(){
+  A = normalizar({ id:'NAV-1', fecha:'2026-09-29', proveedor:'Proveedor SA', folio:'A-9912',
+    email:'prueba@ejemplo.mx', verificador:'prueba@ejemplo.mx', paso:1, creado:1,
+    partidas:[{ codigo:'ABC-1', desc:'Filtro', fact:'10', recib:'8', motivo:'Faltaron 2 piezas',
+                realPV:'4', realBR:'3', real:'7' }] });
+  vista = 'nueva'; msg = '';
+  return A.folio;
+})()`, sandbox);
 
 vm.runInContext([
   "globalThis.__pasos = [];",
@@ -1045,7 +1278,11 @@ test("BUG 1 · Cantidad=\"1.000\" del CFDI se lee como 1 pieza, no como 1000", (
   ok(r[0] === "1", "la cantidad queda en texto \"1\" y no se multiplica por mil: " + JSON.stringify(r));
 });
 
+
+
 test("navegación por clics, guardado local y autoguardado", async () => {
+  /* Se rearma el documento en el Paso 1 antes de avanzar por clics. */
+  armarDocumentoDeNavegacion();
   /* --- Historial: encabezado con Responsable (ya no Línea) ---
      renderHist() lee store.all() (en el test, getDocs devuelve vacío → tabla sin
      filas, pero con el encabezado). Se comprueba que la columna de Línea se
