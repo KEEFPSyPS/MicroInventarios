@@ -3,19 +3,33 @@
  * ---------------------------------------------------------------------------
  * PURGA AUTOMÁTICA de folios vencidos con Firebase Admin SDK (coste $0).
  *
- * Regla de negocio: un folio FINALIZADO (paso 5) se elimina cuando han pasado
- * 7 días desde su finalización (`finalizadoEn`). Los folios ATRASADOS, que no
- * tienen esa marca, se miden por `creado`. Sin excepciones: da igual si tienen
- * diferencias, incidencias, comentarios o quién los creó. El criterio vive en
- * depuracion.js (esElegibleParaPurga) y firestore.rules lo replica, así que la
- * purga que hace la propia app al abrir y la de este script son la MISMA.
+ * QUÉ CAMPO MANDA (esto es lo que decide si un folio se borra o no)
+ *   1) `paso`  → el folio debe estar FINALIZADO: paso >= 5 (PASO_FINAL).
+ *   2) Fecha de referencia, por este orden:
+ *        · `finalizadoEn` (epoch ms) si existe y es > 0  → es lo normal en los
+ *          folios NUEVOS: la app lo sella al llegar al Paso 5.
+ *        · `creado` (epoch ms) en cualquier otro caso    → cubre los folios
+ *          ATRASADOS (cargas y migraciones previas) que están en el Paso 5 pero
+ *          NO traen `finalizadoEn`. Un folio del Paso 5 SIN `finalizadoEn` NO
+ *          queda fuera: se mide por `creado`, que está en todos los documentos.
+ *        · Si no hay NINGUNA de las dos marcas, el documento NO se borra nunca
+ *          (mejor conservar un registro dudoso que borrar evidencia).
+ *   3) Han pasado >= 7 días (SEMANA_MS = 604800000 ms) desde esa referencia.
+ *   `fecha` (el día de recepción, "YYYY-MM-DD") NO se usa para la purga: es un
+ *   dato de negocio y puede ser ANTERIOR a `creado` (una factura de la semana
+ *   pasada capturada hoy). Medir por `fecha` borraría folios recién capturados.
+ *
+ *   El criterio NO vive aquí: está en depuracion.js (esElegibleParaPurga) y
+ *   firestore.rules lo replica (folioVencido()), así que la purga de la app al
+ *   abrir, la del Historial y la de este script son LA MISMA.
  *
  * POR QUÉ ESTE SCRIPT Y NO CLOUD FUNCTIONS
  *   Las Cloud Functions requieren el plan Blaze (tarjeta de crédito). Un
  *   workflow programado de GitHub Actions con una cuenta de servicio del
  *   Admin SDK hace lo mismo a coste $0 y no depende de que alguien abra la app.
- *   La app, además, purga por su cuenta al arrancar (una vez al día), así que
- *   la limpieza ocurre aunque el workflow no esté configurado.
+ *   La app, además, purga por su cuenta al arrancar (una vez al día por
+ *   dispositivo) y al abrir el Historial, así que la limpieza ocurre aunque el
+ *   workflow no esté configurado.
  *
  * QUÉ BORRA EXACTAMENTE
  *   Solo folios que existen, cumplen esElegibleParaPurga() y siguen cumpliéndolo
@@ -37,7 +51,7 @@
  * opcional y solo la necesita este script (y el workflow). Se instala con
  * `npm i --no-save firebase-admin` o la instala el propio workflow.
  * ======================================================================== */
-import { esElegibleParaPurga } from "../depuracion.js";
+import { esElegibleParaPurga, instanteFinalizacion, SEMANA_MS } from "../depuracion.js";
 
 const args = process.argv.slice(2);
 const SECO = args.includes("--seco");
@@ -82,15 +96,40 @@ async function main() {
      criterio se aplica con el MISMO código que la app y las pruebas. */
   const snap = await db.collection("auditorias").get();
   const vencidos = [];
+  /* Folios del Paso 5 que NO se pueden medir (sin finalizadoEn ni creado): se
+     informan para que un documento raro no pase inadvertido. */
+  const sinMarca = [];
   snap.forEach((d) => {
     const datos = d.data();
-    if (esElegibleParaPurga(datos, ahora)) vencidos.push({ id: d.id, folio: datos.folio, paso: datos.paso });
+    if (esElegibleParaPurga(datos, ahora)) {
+      const fin = instanteFinalizacion(datos);
+      vencidos.push({
+        id: d.id,
+        folio: datos.folio,
+        paso: datos.paso,
+        /* Campo que decidió la antigüedad: finalizadoEn (folio nuevo) o creado
+           (folio atrasado, sin la marca del Paso 5). */
+        por: datos && Number(datos.finalizadoEn) > 0 ? "finalizadoEn" : "creado",
+        dias: Math.floor((ahora - fin) / (24 * 60 * 60 * 1000))
+      });
+    } else if ((Number(datos.paso) || 0) >= 5 && instanteFinalizacion(datos) <= 0) {
+      sinMarca.push({ id: d.id, folio: datos.folio });
+    }
   });
 
   console.log(`Purga de folios vencidos (proyecto ${PROYECTO}${SECO ? ", modo seco" : ""})`);
+  console.log(`  criterio        : paso >= 5 y ${SEMANA_MS / 86400000} días desde finalizadoEn (o creado si no existe)`);
   console.log(`  folios revisados: ${snap.size}`);
   console.log(`  folios vencidos : ${vencidos.length}`);
-  vencidos.forEach((v) => console.log(`   - ${v.id} · folio "${v.folio || ""}" · paso ${v.paso}`));
+  vencidos.forEach((v) =>
+    console.log(`   - ${v.id} · folio "${v.folio || ""}" · paso ${v.paso} · ${v.dias} días por ${v.por}`)
+  );
+  if (sinMarca.length) {
+    /* No se borran: sin ninguna marca de fecha no hay forma de saber su
+       antigüedad y borrarlos perdería evidencia sin criterio. */
+    console.log(`  sin marca de fecha (no se tocan): ${sinMarca.length}`);
+    sinMarca.forEach((v) => console.log(`   - ${v.id} · folio "${v.folio || ""}" (Paso 5 sin finalizadoEn ni creado)`));
+  }
   if (SECO || !vencidos.length) return;
 
   /* Borrado en el SERVIDOR con recursiveDelete: `batch.delete(doc)` deja las

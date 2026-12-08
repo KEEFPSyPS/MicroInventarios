@@ -218,6 +218,10 @@ vm.runInContext([
   "  problemaDePermiso, motivoPermiso, msgNoGuardado, AVISO_PERMISO, AVISO_RED, firebaseError,",
   "  rechazo: () => rechazoGuardado, indicador: () => textoIndicador(),",
   "  guardar: () => globalThis.__guardar(),",
+  "  comAbierto: () => comAbierto, alternarComentario, cerrarComentario, campoEnfocado,",
+  "  motivoVisible, motivoVigente, tieneComentario,",
+  "  purgarFoliosVencidos, borrarVencidos, leerMarcaPurga, soltarFolioPurgado, store,",
+  "  listaVista: () => window._list, setVista: v => { vista = v; },",
   "  estadoAuto: () => ({ msg: autoguardadoMsg, rechazo: rechazoGuardado, guardando: autoguardando }),",
   "  editado: () => editadoPor, remoto: () => folioRemoto,",
   "  autoguardar: () => globalThis.__auto(),",
@@ -616,10 +620,83 @@ test("Paso 3: con diferencia, el motivo es OBLIGATORIO para avanzar", conA(() =>
   ok(r.sinMotivo === false, "con diferencia y sin motivo NO se puede avanzar del Paso 3");
   ok(r.conMotivo === true, "con el motivo capturado sí se puede avanzar");
   ok(/data-k="motivo"/.test(r.pantalla), "el Paso 3 pinta un cuadro de motivo por partida");
-  ok(/aria-required="true"/.test(r.pantalla) && /aria-required="false"/.test(r.pantalla),
-     "el motivo se marca obligatorio SOLO en la partida que no cuadra");
   ok(/maxlength="300"/.test(r.pantalla), "el motivo acepta como máximo 300 caracteres");
+  ok(/aria-required="true"/.test(r.pantalla),
+     "la caja del motivo que SI se pinta es obligatoria (aria-required)");
 }));
+/* ============ Paso 3: la caja del motivo solo existe si HAY DIFERENCIA =======
+   Reporte real: el `<input data-k="motivo">` se pintaba SIEMPRE, incluso cuando la
+   partida aun no tenia `recib` capturado o cuadraba en 0. Ahora la celda entera se
+   oculta (`hidden`) mientras no haya diferencia, y se muestra tanto al cargar el
+   paso como en vivo al teclear `recib` (sin repintar la tabla). */
+test("Paso 3: el motivo esta OCULTO si la partida cuadra o falta `recib`", conA(() => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    A = normalizar(blank());
+    A.fecha = "2026-10-23"; A.proveedor = "ACME"; A.folio = "F-MOT"; A.paso = 3;
+    A.partidas = [
+      /* 0: sin capturar lo recibido -> no hay diferencia posible */
+      { codigo: "A1", desc: "Sin capturar", fact: "10", recib: "", realPV: "", realBR: "", real: "", motivo: "sobra" },
+      /* 1: cuadra exacto -> no hay diferencia */
+      { codigo: "B2", desc: "Cuadra", fact: "10", recib: "10", realPV: "", realBR: "", real: "" }
+    ];
+    const pantalla = paso(3);
+    /* Celdas del motivo: una por partida, cada una marcada con data-m. */
+    const celdas = [...pantalla.matchAll(/<td class="td-motivo" data-m="(\\d+)"([^>]*)>/g)]
+      .map(m => ({ i: m[1], oculta: /hidden/.test(m[2]) }));
+    return JSON.stringify({ celdas, pantalla });
+  })()`, sandbox));
+  ok(r.celdas.length === 2, "hay una celda de motivo por partida: " + r.celdas.length);
+  ok(r.celdas[0].oculta === true, "sin `recib` capturado, la caja del motivo esta OCULTA");
+  ok(r.celdas[1].oculta === true, "con la partida cuadrada (fact === recib), la caja esta OCULTA");
+  /* Un motivo escrito antes NO se pinta si la partida ya no tiene diferencia. */
+  ok(!/value="sobra"/.test(r.pantalla),
+     "un motivo residual no se muestra cuando la partida ya no tiene diferencia");
+}));
+
+test("Paso 3: el motivo es VISIBLE cuando hay diferencia positiva o negativa", conA(() => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    A = normalizar(blank());
+    A.fecha = "2026-10-23"; A.proveedor = "ACME"; A.folio = "F-DIF"; A.paso = 3;
+    A.partidas = [
+      /* 0: faltante (diferencia negativa) */
+      { codigo: "A1", desc: "Falta", fact: "10", recib: "8", realPV: "", realBR: "", real: "" },
+      /* 1: sobrante (diferencia positiva) */
+      { codigo: "B2", desc: "Sobra", fact: "5", recib: "7", realPV: "", realBR: "", real: "" }
+    ];
+    const pantalla = paso(3);
+    const celdas = [...pantalla.matchAll(/<td class="td-motivo" data-m="(\\d+)"([^>]*)>/g)]
+      .map(m => ({ i: m[1], oculta: /hidden/.test(m[2]) }));
+    return JSON.stringify({ celdas });
+  })()`, sandbox));
+  ok(r.celdas.length === 2, "las dos partidas con diferencia pintan su celda de motivo");
+  ok(r.celdas[0].oculta === false, "con FALTANTE (10 vs 8) la caja del motivo se muestra");
+  ok(r.celdas[1].oculta === false, "con SOBRANTE (5 vs 7) la caja del motivo se muestra");
+}));
+
+test("Paso 3: al teclear `recib` el motivo aparece y desaparece en vivo", conA(() => {
+  /* La decision vive en motivoVisible()/motivoVigente() (esquema.js), que es lo
+     que consulta el manejador `input` REAL sin repintar la tabla. */
+  const vis = JSON.parse(vm.runInContext(`(function(){
+    const p = { fact: "10", recib: "" };
+    const pasos = [motivoVisible(p)];               /* sin recibir -> oculto */
+    p.recib = "10"; pasos.push(motivoVisible(p));   /* cuadra -> oculto */
+    p.recib = "8";  pasos.push(motivoVisible(p));   /* faltante -> visible */
+    p.recib = "12"; pasos.push(motivoVisible(p));   /* sobrante -> visible */
+    p.recib = "10"; pasos.push(motivoVisible(p));   /* corrige y cuadra -> oculto */
+    p.motivo = "quedo escrito";
+    return JSON.stringify({ pasos, residual: motivoVigente(p) });
+  })()`, sandbox));
+  ok(vis.pasos[0] === false, "con `recib` vacio el motivo esta oculto");
+  ok(vis.pasos[1] === false, "recib=10 (cuadra) -> motivo oculto");
+  ok(vis.pasos[2] === true, "recib=8 (faltante) -> motivo visible");
+  ok(vis.pasos[3] === true, "recib=12 (sobrante) -> motivo visible");
+  ok(vis.pasos[4] === false, "al corregir y volver a cuadrar, el motivo se oculta otra vez");
+  ok(vis.residual === "",
+     "sin diferencia, motivoVigente() queda vacio: no queda motivo residual en PDF/resumen");
+}));
+
+
+
 
 test("Paso 3: si la partida cuadra, NO se pide motivo", conA(() => {
   const r = JSON.parse(vm.runInContext(`(function(){
@@ -648,10 +725,17 @@ test("Paso 3: el motivo se guarda en la partida y se recorta a 300", conA(() => 
 
 /* ============ Fase 3 · Paso 4: comentario discreto de hasta 300 ============ */
 test("Paso 4: el comentario es discreto y se limita a 300 caracteres", conA(() => {
-  const pantalla = vm.runInContext("paso(4)", sandbox);
+  /* Se abre el panel para ver el textarea (cerrado no se pinta: así la tabla del
+     Paso 4 no arrastra una caja de texto por cada artículo). */
+  const pantalla = vm.runInContext("(function(){ alternarComentario(0); const h = paso(4); cerrarComentario(); return h; })()", sandbox);
   ok(/data-com="0"/.test(pantalla), "cada artículo tiene su ícono de comentario");
-  ok(/com-caja/.test(pantalla), "el cuadro de comentario va plegado dentro de su caja");
   ok(/maxlength="300"/.test(pantalla), "el comentario admite como máximo 300 caracteres");
+  /* El cuadro de comentario YA NO es un input estrecho dentro de la celda de 44px:
+     es un PANEL a todo el ancho con textarea rows=4. Se abre al pulsar el ícono
+     (aquí no hay ninguno abierto, así que el panel no se pinta todavía). */
+  ok(!/<td class="td-com"><input data-i/.test(pantalla),
+     "el campo de comentario ya NO vive dentro de la celda estrecha de la tabla");
+  ok(!/com-caja/.test(pantalla), "la caja vieja (.com-caja) ya no se pinta");
 }));
 
 test("Paso 4: el comentario se guarda, se recorta a 300 y se marca para la fusión", conA(() => {
@@ -667,6 +751,106 @@ test("Paso 4: el comentario se guarda, se recorta a 300 y se marca para la fusi�
   ok(res.largo === 300, "el comentario se recorta a 300 caracteres: " + res.largo);
   ok(/comentario/.test(res.marcado), "el comentario queda marcado para la fusión (_m): " + res.marcado);
   ok(res.visible === true, "el Paso 4 sigue pintando la columna de comentario");
+}));
+/* ============ Paso 4: panel del comentario (amplio, estable, sin cierres) =====
+   Reporte real: (a) el cuadro era un input dentro de una celda de 44px, donde en
+   móvil no se ve lo que se escribe; (b) al abrirlo solo se cambiaba `hidden` en el
+   DOM, así que el eco del autoguardado en onSnapshot repintaba la tabla, lo
+   cerraba y expulsaba el foco. Ahora hay un PANEL con textarea rows=4, contador
+   X/300 y botón Listo, y su estado vive en `comAbierto`. */
+test("Paso 4: el panel del comentario es amplio, con textarea y contador /300", conA(() => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    A = normalizar(blank());
+    A.fecha = "2026-10-23"; A.proveedor = "ACME"; A.folio = "F-COM"; A.paso = 4;
+    A.partidas = [{ codigo: "A1", desc: "Pieza", fact: "5", recib: "5", realPV: "", realBR: "", real: "" },
+                  { codigo: "B2", desc: "Otra", fact: "3", recib: "3", realPV: "", realBR: "", real: "" }];
+    A = normalizar(A);
+    const sinPanel = /id="com-panel"/.test(paso(4));
+    /* Se abre el comentario del articulo 1 (indice 1). */
+    alternarComentario(1);
+    const html = paso(4);
+    return JSON.stringify({ sinPanel, html, abierto: comAbierto });
+  })()`, sandbox));
+  ok(r.sinPanel === false, "con el panel cerrado no se pinta ninguna caja de comentario");
+  ok(r.abierto === 1, "el estado recuerda QUE articulo tiene el comentario abierto");
+  ok(/class="com-panel"/.test(r.html), "con el comentario abierto se pinta un panel a todo el ancho");
+  ok(/rows="4"/.test(r.html), "el panel usa rows=4 (no un input de una linea)");
+  ok(/<textarea/.test(r.html), "el comentario se captura en un textarea");
+  ok(/maxlength="300"/.test(r.html), "el textarea conserva el tope de 300 caracteres");
+  ok(/Comentario del art/.test(r.html), "el panel identifica el articulo al que pertenece");
+  ok(/id="comCuenta"/.test(r.html), "hay un contador en vivo del texto escrito");
+  ok(/data-com-cerrar="1"/.test(r.html) && /Listo/.test(r.html),
+     "hay un boton explicito Listo para cerrar (nada se cierra solo)");
+}));
+
+test("Paso 4: el panel NO se cierra con el autoguardado ni con el eco de onSnapshot", conA(() => {
+  /* Reproduce el fallo reportado: se abre el comentario, el usuario escribe y se
+     detiene; el autoguardado dispara y el servidor devuelve el mismo documento
+     (eco). Antes, render() reconstruia #app.innerHTML y cerraba la caja. */
+  const r = JSON.parse(vm.runInContext(`(function(){
+    usuario = { uid:'u-ana', email:'ana@ejemplo.mx', emailVerified:true };
+    A = normalizar({ id:'A-COM', uid:'u-ana', email:'ana@ejemplo.mx', fecha:'2026-10-23',
+      proveedor:'ACME', folio:'C-1', verificador:'Ana', paso:4, creado:1,
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'5', recib:'5', realPV:'2', realBR:'2', real:'4' },
+                 { pid:'p2', codigo:'B2', desc:'Otra', fact:'3', recib:'3', realPV:'1', realBR:'1', real:'2' } ] });
+    A._fb = 'del-servidor';
+    vista = 'nueva'; msg = '';
+    A.hist = huella(A);                 /* sin cambios pendientes: se podria pisar */
+    alternarComentario(0);              /* el usuario abre el comentario del articulo 1 */
+    /* El usuario escribe en el textarea (manejador input REAL). */
+    globalThis.__handlers.input({ target: { dataset: { i: '0', k: 'comentario' }, value: 'Caja golpeada' } });
+    const escrito = A.partidas[0].comentario;
+    /* El autoguardado confirma: la huella queda igual al respaldo (eco propio). */
+    A.hist = huella(A);
+    /* El servidor devuelve EXACTAMENTE ese documento (eco de onSnapshot). */
+    suscribirFolio('A-COM');
+    const cb = globalThis.__snapCb;
+    globalThis.__snapCb = null;
+    cb({ exists:()=>true, data:()=>({ id:'A-COM', uid:'u-ana', email:'ana@ejemplo.mx',
+      fecha:'2026-10-23', proveedor:'ACME', folio:'C-1', verificador:'Ana', paso:4, creado:1,
+      actualizadoPor:'ana@ejemplo.mx', actualizadoEn:'t',
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'5', recib:'5', realPV:'2', realBR:'2', real:'4', comentario:'Caja golpeada' },
+                 { pid:'p2', codigo:'B2', desc:'Otra', fact:'3', recib:'3', realPV:'1', realBR:'1', real:'2' } ] }) });
+    return JSON.stringify({ escrito, abierto: comAbierto, texto: A.partidas[0].comentario,
+      html: paso(4), enfocado: campoEnfocado() });
+  })()`, sandbox));
+  ok(r.escrito === "Caja golpeada", "lo escrito queda en la partida antes del autoguardado");
+  ok(r.abierto === 0, "tras el eco del servidor el panel SIGUE abierto (comAbierto=" + r.abierto + ")");
+  ok(r.texto === "Caja golpeada", "y conserva EXACTAMENTE lo escrito: " + r.texto);
+  ok(/class="com-panel"/.test(r.html) && /Caja golpeada/.test(r.html),
+     "el panel sigue en pantalla con el texto escrito");
+  ok(r.enfocado === true, "con el panel abierto se considera un campo en foco (no se repinta)");
+}));
+
+test("Paso 4: el panel solo se cierra con Listo o al alternar el icono", conA(() => {
+  const r = JSON.parse(vm.runInContext(`(function(){
+    A = normalizar(blank());
+    A.fecha = "2026-10-23"; A.proveedor = "ACME"; A.folio = "F-CIE"; A.paso = 4;
+    A.partidas = [{ codigo: "A1", desc: "Pieza", fact: "5", recib: "5", realPV: "", realBR: "", real: "" }];
+    A = normalizar(A);
+    const out = {};
+    /* Estado limpio: comAbierto es memoria de modulo y podria venir abierto del
+       test anterior. */
+    cerrarComentario();
+    alternarComentario(0);
+    out.abre = comAbierto;
+    /* Cerrar (boton Listo) NO borra lo escrito. */
+    A.partidas[0].comentario = "nota";
+    cerrarComentario();
+    out.trasListo = comAbierto;
+    out.conservado = A.partidas[0].comentario;
+    /* Pulsar el mismo icono otra vez alterna (abre/cierra). */
+    alternarComentario(0);
+    out.reabre = comAbierto;
+    alternarComentario(0);
+    out.alternado = comAbierto;
+    return JSON.stringify(out);
+  })()`, sandbox));
+  ok(r.abre === 0, "el icono abre el panel del articulo 0");
+  ok(r.reabre === 0, "pulsar el icono otra vez lo vuelve a abrir");
+  ok(r.trasListo === -1, "el boton Listo cierra el panel (-1 = ninguno abierto)");
+  ok(r.conservado === "nota", "cerrar NO borra lo escrito: sigue en la partida");
+  ok(r.alternado === -1, "pulsar el icono otra vez lo vuelve a cerrar (alterna)");
 }));
 
 /* ============ Fase 3 · Paso 5: compartir el PDF ============ */
@@ -748,8 +932,10 @@ vm.runInContext([
 function conA(fn) {
   return () => {
     const antes = vm.runInContext("JSON.stringify({ A: A, vista: vista })", sandbox);
+    /* `comAbierto` es estado de módulo (panel del comentario del Paso 4): se
+       reinicia en cada prueba para que un panel abierto no se filtre a la siguiente. */
     const restaurar = () => vm.runInContext(
-      "(function(s){ const o = JSON.parse(s); A = normalizar(o.A); vista = o.vista; msg = ''; })(globalThis.__restaurar)",
+      "(function(s){ const o = JSON.parse(s); A = normalizar(o.A); vista = o.vista; msg = ''; cerrarComentario(); })(globalThis.__restaurar)",
       Object.assign(sandbox, { __restaurar: antes })
     );
     try { return fn(); } finally { restaurar(); }
@@ -1660,8 +1846,149 @@ test("el folio eliminado desde otro dispositivo: no se avisa del borrado y el au
   ok(/ya no existe/.test(r.avisoAlReabrir), "al reabrir un folio eliminado se avisa con claridad: " + r.avisoAlReabrir);
   ok(r.vistaTrasReabrir === "hist", "y se vuelve al historial en lugar de abrir un fantasma: " + r.vistaTrasReabrir);
 });
+/* ============ PURGA de folios vencidos (> 7 días tras finalizar) ============
+   Reporte real: seguían viéndose folios de más de 7 días. La causa tenía dos
+   frentes: (1) `purgarFoliosVencidos()` guardaba localStorage.purga_vista aunque
+   algún store.remove() hubiera fallado, así que un permission-denied (reglas sin
+   desplegar) bloqueaba los reintentos 20 h; (2) el Historial pintaba la lista ya
+   leída SIN comprobar vencimientos, así que lo vencido seguía a la vista hasta el
+   siguiente arranque. */
+const DIA_MS = 24 * 60 * 60 * 1000;
+
+/* Folio finalizado con `dias` de antigüedad desde su finalización. */
+function folioVencido(id, dias, extra) {
+  const ahora = Date.now();
+  return Object.assign({
+    id, folio: id, proveedor: "ACME", fecha: "2026-01-01", paso: 5,
+    finalizadoEn: ahora - dias * DIA_MS,
+    creado: ahora - (dias + 20) * DIA_MS,
+    email: "prueba@ejemplo.mx", verificador: "prueba@ejemplo.mx",
+    partidas: [{ pid: "p-" + id, codigo: "A1", desc: "Pieza", fact: "5", recib: "5",
+                 realPV: "3", realBR: "2", real: "5" }]
+  }, extra || {});
+}
+
+test("purga: si store.remove() falla NO se bloquea el reintento posterior", async () => {
+  /* Primer intento: el borrado falla (reglas sin desplegar → permission-denied). */
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u1', email:'prueba@ejemplo.mx', emailVerified:true };
+    vista = 'nueva';
+    globalThis.__lsDel('purga_vista');
+    const removeReal = store.remove, allReal = store.all;
+    /* store.remove() rechaza como lo haría un permission-denied real. */
+    store.remove = async () => { const e = new Error('Missing or insufficient permissions.'); e.code = 'permission-denied'; throw e; };
+    globalThis.__listaLectura = [ ${JSON.stringify(folioVencido("V-1", 9))}, ${JSON.stringify(folioVencido("V-2", 8))} ];
+    store.all = async () => globalThis.__listaLectura;
+    const primero = await purgarFoliosVencidos();
+    const marcaTrasFallo = localStorage.getItem('purga_vista');
+    /* Segundo intento: ahora las reglas SI dejan borrar. */
+    const borrados = [];
+    store.remove = async (id) => { borrados.push(id); };
+    const segundo = await purgarFoliosVencidos();
+    store.remove = removeReal; store.all = allReal;
+    return JSON.stringify({ primero, marcaTrasFallo, segundo, borrados,
+      marcaFinal: JSON.parse(localStorage.getItem('purga_vista') || '{}') });
+  })()`, sandbox));
+  ok(r.primero === 0, "el primer intento no borra nada (todos los borrados fallan): " + r.primero);
+  const marca = JSON.parse(r.marcaTrasFallo || "{}");
+  ok(typeof marca.en !== "number",
+     "un fallo NO fija la marca en (no bloquea la purga durante 20 h): " + r.marcaTrasFallo);
+  ok(marca.fallos === 2, "se deja constancia de los 2 fallos: " + marca.fallos);
+  ok(r.segundo === 2, "el reintento SI purga los mismos folios: " + r.segundo);
+  ok(r.borrados.join(",") === "V-1,V-2", "se reintentaron exactamente los vencidos: " + r.borrados.join(","));
+  ok(typeof r.marcaFinal.en === "number" && r.marcaFinal.borrados === 2,
+     "una purga completa SI fija la marca (con techo de 20 h)");
+});
 
 
 
+
+
+
+
+test("purga: al abrir el Historial se purgan los vencidos y dejan de mostrarse", async () => {
+  /* La lista que trae store.all() ya incluye un folio de 9 días: la MISMA lectura
+     del Historial debe purgarlo y desaparecer de la tabla y de window._list. */
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u1', email:'prueba@ejemplo.mx', emailVerified:true };
+    A = normalizar(blank());                 /* el folio abierto no es el vencido */
+    vista = 'hist';
+    globalThis.__lsDel('purga_vista');
+    globalThis.__listaLectura = [ ${JSON.stringify(folioVencido("VIEJO", 9))},
+      ${JSON.stringify(folioVencido("RECIENTE", 2))} ];
+    const allReal = store.all, removeReal = store.remove;
+    store.all = async () => globalThis.__listaLectura;
+    const borrados = [];
+    store.remove = async (id) => { borrados.push(id); };
+    await renderHist();
+    const enLista = (window._list || []).map(x => x.id);
+    /* El cuerpo de la tabla se pinta en #histCuerpo (renderHist -> pintarCuerpo);
+       en el DOM mínimo del test es un nodo propio. */
+    const cuerpo = nodo('histCuerpo').innerHTML || '';
+    store.all = allReal; store.remove = removeReal;
+    return JSON.stringify({ borrados, enLista, cuerpo });
+  })()`, sandbox));
+  ok(r.borrados.length === 1 && r.borrados[0] === "VIEJO",
+     "se purga el folio de 9 dias (y solo ese): " + r.borrados.join(","));
+  ok(!r.enLista.includes("VIEJO"),
+     "window._list deja de contener el folio vencido: " + r.enLista.join(","));
+  ok(r.enLista.includes("RECIENTE"),
+     "el folio de 2 dias se conserva (no ha vencido): " + r.enLista.join(","));
+  ok(!/VIEJO/.test(r.cuerpo),
+     "el folio vencido ya NO aparece en la tabla del Historial");
+  ok(/RECIENTE/.test(r.cuerpo), "el folio vigente si sigue en la tabla");
+});
+
+test("purga: un folio finalizado sin finalizadoEn se mide por creado", async () => {
+  /* Folios ATRASADOS (cargas/migraciones previas): están en el Paso 5 pero no
+     llevan la marca. Se deben purgar igual, tanto por esElegibleParaPurga como por
+     la purga del Historial. */
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u1', email:'prueba@ejemplo.mx', emailVerified:true };
+    vista = 'hist';
+    globalThis.__lsDel('purga_vista');
+    const ahora = Date.now();
+    const atrasado = { id:'ATRASADO', folio:'ATRASADO', proveedor:'ACME', fecha:'2026-01-01',
+      paso:5, creado: ahora - 40 * 24*60*60*1000, email:'prueba@ejemplo.mx',
+      verificador:'prueba@ejemplo.mx',
+      partidas:[{ pid:'p1', codigo:'A1', desc:'P', fact:'5', recib:'5', realPV:'3', realBR:'2', real:'5' }] };
+    const elegible = esElegibleParaPurga(atrasado, ahora);
+    globalThis.__listaLectura = [atrasado];
+    const allReal = store.all, removeReal = store.remove;
+    store.all = async () => globalThis.__listaLectura;
+    const borrados = [];
+    store.remove = async (id) => { borrados.push(id); };
+    await renderHist();
+    store.all = allReal; store.remove = removeReal;
+    return JSON.stringify({ elegible, borrados });
+  })()`, sandbox));
+  ok(r.elegible === true, "un folio del Paso 5 sin finalizadoEn y con 40 dias se mide por creado");
+  ok(r.borrados[0] === "ATRASADO", "y la purga del Historial lo elimina: " + r.borrados.join(","));
+});
+
+test("purga: el folio ABIERTO que venció también se purga y la pantalla lo suelta", async () => {
+  /* Antes se excluía con `a.id !== A.id`: un folio del Paso 5 abierto en pantalla
+     NUNCA se purgaba, y por eso seguía apareciendo más de una semana después. */
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u1', email:'prueba@ejemplo.mx', emailVerified:true };
+    A = normalizar(${JSON.stringify(folioVencido("ABIERTO", 9))});
+    vista = 'nueva'; msg = '';
+    globalThis.__lsDel('purga_vista');
+    globalThis.__listaLectura = [ ${JSON.stringify(folioVencido("ABIERTO", 9))} ];
+    const allReal = store.all, removeReal = store.remove;
+    store.all = async () => globalThis.__listaLectura;
+    const borrados = [];
+    store.remove = async (id) => { borrados.push(id); };
+    const n = await purgarFoliosVencidos();
+    store.all = allReal; store.remove = removeReal;
+    return JSON.stringify({ n, borrados, idTrasPurga: A.id, aviso: msg });
+  })()`, sandbox));
+  ok(r.n === 1 && r.borrados[0] === "ABIERTO",
+     "la purga de arranque elimina el folio abierto que venció: " + r.borrados.join(","));
+  ok(r.idTrasPurga !== "ABIERTO",
+     "tras la purga la pantalla suelta el folio borrado y abre uno nuevo: " + r.idTrasPurga);
+  ok(/se eliminó automáticamente/.test(r.aviso),
+     "y se avisa al usuario de que su folio cumplió la retención: " + r.aviso);
+});
 
 

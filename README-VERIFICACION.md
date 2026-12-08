@@ -205,10 +205,22 @@ que sí los tenía se rechaza:
 
 | Aspecto | Cómo queda |
 |---|---|
-| Criterio | Folio en **Paso 5** y **≥ 7 días** desde `finalizadoEn`; si no existe esa marca (folios atrasados), desde `creado`. Definido en `depuracion.js` y replicado en `firestore.rules` (`folioVencido()`), verificado por `tests/esquema.test.cjs`. |
-| Sin excepciones | Se elimina aunque tenga diferencias, incidencias o comentarios, y sea de cualquier usuario. |
-| Mecanismo 1 (siempre activo) | La app purga al abrirse, **una vez al día por dispositivo**, sin bloquear la pantalla. Las reglas permiten a cualquier usuario activo borrar un folio **vencido de otro** (condición acotada: solo vencidos). |
+| Criterio | Folio en **Paso 5** y **≥ 7 días (604800000 ms, `SEMANA_MS`)** desde `finalizadoEn`; si no existe esa marca (folios **atrasados** de cargas/migraciones previas) desde `creado`. El campo `fecha` (día de recepción) **no** interviene: puede ser anterior a `creado` y borraría folios recién capturados. Definido en `depuracion.js` (`esElegibleParaPurga`) y replicado en `firestore.rules` (`folioVencido()`), verificado por `tests/esquema.test.cjs`. |
+| Sin excepciones | Se elimina aunque tenga diferencias, incidencias o comentarios, y sea de cualquier usuario. **Incluso el folio abierto en pantalla**: si venció, se borra y la app suelta la copia en memoria (abre un folio nuevo y avisa), para que el autoguardado no lo recree. |
+| Mecanismo 1 (siempre activo) | La app purga **al abrirse** (una vez al día por dispositivo) y **al abrir el Historial**, aprovechando la lectura que ya hace `store.all()`: lo vencido se elimina y desaparece de la tabla al instante, sin esperar al cooldown de 20 h. Las reglas permiten a cualquier usuario activo borrar un folio **vencido de otro** (condición acotada: solo vencidos). |
+| Sin ocultar fallos | La marca `localStorage.purga_vista` **solo** se renueva con una purga **completa**. Si algún `store.remove()` falla (p. ej. `permission-denied` porque las reglas no estaban desplegadas), no se fija la ventana de 20 h y en la consola aparece `[purga] no se pudo eliminar el folio …` con la causa y la pista de despliegue. El siguiente arranque o la apertura del Historial reintentan. |
 | Mecanismo 2 (recomendado) | Workflow programado **gratuito** `.github/workflows/purga-folios.yml` + `scripts/purgar-folios.mjs` con Firebase Admin SDK. No depende de que nadie abra la app. |
+
+> **Despliegue obligatorio:** la purga borra folios **ajenos** vencidos gracias a
+> `folioVencido()` en `firestore.rules`. Si esas reglas aún no están desplegadas en
+> `microinventarios-a7998`, los borrados desde la app fallan con `permission-denied`
+> y los folios siguen a la vista. Orden correcto:
+>
+> ```bash
+> firebase deploy --only firestore:rules      # primero las reglas
+> firebase deploy --only hosting              # después la app
+> firebase deploy --only firestore:rules,hosting   # o los dos a la vez
+> ```
 
 Para activar el workflow (una sola vez):
 
@@ -218,6 +230,9 @@ Para activar el workflow (una sola vez):
    Agent** → *Claves → Agregar clave → JSON* (se descarga el archivo).
 2. GitHub → repo → **Settings → Secrets and variables → Actions → New repository
    secret**: nombre `FIREBASE_SERVICE_ACCOUNT`, valor = el JSON completo.
+   **Sin este secreto el workflow falla con un mensaje claro y no borra nada**:
+   es el único paso manual que falta para que la purga corra también del lado de
+   GitHub Actions.
 3. Listo: corre todos los días a las 07:00 UTC y también a mano (*Actions →
    Purga de folios vencidos → Run workflow*, con opción de *modo seco*).
 
@@ -227,6 +242,11 @@ Comprobar en local sin borrar nada:
 npm i --no-save firebase-admin
 node scripts/purgar-folios.mjs --seco
 ```
+
+El script imprime, por cada folio vencido, **qué campo decidió** la antigüedad
+(`por finalizadoEn` o `por creado`) y cuántos días lleva, y lista aparte los
+folios del Paso 5 **sin ninguna marca de fecha** (esos no se tocan: sin dato de
+antigüedad no se borra evidencia).
 
 ## App Check (paso manual pendiente)
 

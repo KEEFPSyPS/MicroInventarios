@@ -58,6 +58,36 @@ test("hayDiferencia() decide cuándo se exige el motivo (Paso 3)", async () => {
   assert.equal(hayDiferencia(null), false);
 });
 
+test("motivoVisible()/motivoVigente(): el motivo solo existe si HAY diferencia", async () => {
+  const { motivoVisible, motivoVigente } = await cargar("esquema.js");
+  /* La caja del motivo del Paso 3 se muestra SOLO con diferencia: mientras `recib`
+     esté vacío o `fact === recib`, no aparece. */
+  assert.equal(motivoVisible({ fact: "10", recib: "" }), false, "sin recibir → oculto");
+  assert.equal(motivoVisible({ fact: "10", recib: "10" }), false, "cuadra → oculto");
+  assert.equal(motivoVisible({ fact: "10", recib: "8" }), true, "faltante → visible");
+  assert.equal(motivoVisible({ fact: "10", recib: "12" }), true, "sobrante → visible");
+  assert.equal(motivoVisible(null), false);
+
+  /* `motivoVigente` decide qué texto se conserva: con la partida ya cuadrada, un
+     motivo escrito antes NO debe salir en el resumen ni en el PDF. */
+  assert.equal(motivoVigente({ fact: "10", recib: "8", motivo: "Faltaron 2" }), "Faltaron 2",
+    "con diferencia se conserva lo escrito");
+  assert.equal(motivoVigente({ fact: "10", recib: "10", motivo: "Faltaron 2" }), "",
+    "sin diferencia el motivo residual desaparece (ni PDF ni resumen)");
+  assert.equal(motivoVigente({ fact: "10", recib: "", motivo: "x" }), "",
+    "sin `recib` tampoco se muestra un motivo");
+  assert.equal(motivoVigente(null), "");
+});
+
+test("tieneComentario() no depende de ninguna diferencia (Paso 4)", async () => {
+  const { tieneComentario } = await cargar("esquema.js");
+  assert.equal(tieneComentario({ comentario: "Revisar" }), true);
+  assert.equal(tieneComentario({ comentario: "   " }), false, "solo espacios = sin comentario");
+  assert.equal(tieneComentario({ comentario: "" }), false);
+  assert.equal(tieneComentario({}), false);
+  assert.equal(tieneComentario(null), false);
+});
+
 test("textoLimitado() recorta a 300 y no toca lo que cabe", async () => {
   const { textoLimitado } = await cargar("esquema.js");
   assert.equal(textoLimitado("x".repeat(400), 300).length, 300);
@@ -130,6 +160,25 @@ test("reporte.js: la tabla incluye la columna de incidencia con motivo y comenta
   assert.equal(tabla.head[9], "Incidencia / comentario");
   assert.match(tabla.body[0][9], /Motivo: Faltó una caja/);
   assert.match(tabla.body[0][9], /Comentario: Avisar al proveedor/);
+});
+
+test("reporte.js: no imprime un motivo residual si la partida ya cuadra", async () => {
+  /* Si el usuario corrigió lo recibido y la partida quedó igual a lo facturado, el
+     motivo escrito antes ya no describe ninguna incidencia: no debe salir en el PDF
+     (mismo criterio que esquema.js:motivoVigente y la pantalla del Paso 5). */
+  const { notaDePartida } = await cargar("reporte.js");
+  assert.equal(
+    notaDePartida({ fact: "10", recib: "8", motivo: "Faltaron 2" }),
+    "Motivo: Faltaron 2",
+    "con diferencia el motivo sí se imprime");
+  assert.equal(
+    notaDePartida({ fact: "10", recib: "10", motivo: "Faltaron 2" }),
+    "",
+    "con la partida cuadrada el motivo residual desaparece del PDF");
+  assert.equal(
+    notaDePartida({ fact: "10", recib: "10", motivo: "Faltaron 2", comentario: "Revisar" }),
+    "Comentario: Revisar",
+    "el comentario del artículo se conserva aunque la partida cuadre");
 });
 
 test("reporte.js: se niega a reportar auditorías incompletas", async () => {

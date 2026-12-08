@@ -264,8 +264,19 @@ service cloud.firestore {
 
       /* ---------- Trazabilidad y protección de datos (R2) ---------- */
 
-      /* Instante de finalización del folio y "vencido" a los 7 días. Mismo
-         criterio que depuracion.js:estaFinalizado()/instanteFinalizacion(). */
+      /* QUÉ CAMPO MANDA EN LA PURGA (idéntico a depuracion.js:esElegibleParaPurga):
+           · `paso >= 5`  → el folio está FINALIZADO (ciclo cerrado);
+           · la antigüedad se mide por `finalizadoEn` cuando existe (> 0), y por
+             `creado` cuando NO existe. Ese segundo caso cubre los folios
+             ATRASADOS (cargas y migraciones previas): están en el Paso 5 pero no
+             traen la marca, y NO deben quedarse fuera de la purga.
+           · 7 días = 604800000 ms (depuracion.js:SEMANA_MS).
+           · `fecha` (día de recepción "YYYY-MM-DD") NO interviene: puede ser
+             anterior a `creado` (factura de días atrás capturada hoy) y medir por
+             ella borraría folios recién capturados.
+         Si el documento no trae NINGUNA de las dos marcas, `finDeCiclo()` devuelve
+         `creado` igualmente; un documento sin `creado` no pasa `contenidoValido()`,
+         así que no puede existir en la colección. */
       function finDeCiclo(d) {
         return ('finalizadoEn' in d && d.finalizadoEn is int && d.finalizadoEn > 0)
                ? d.finalizadoEn : d.creado;

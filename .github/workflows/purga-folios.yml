@@ -7,13 +7,19 @@ name: Purga de folios vencidos
 #   programado de GitHub Actions con Firebase Admin SDK.
 # · Se ejecuta todos los días a las 07:00 UTC (01:00 en México, DST aparte) y
 #   también a mano desde la pestaña Actions ("Run workflow").
-# · La app TAMBIÉN purga por su cuenta al abrirse (una vez al día por
-#   dispositivo), así que la limpieza ocurre aunque este workflow no esté
-#   configurado. Este es el mecanismo más robusto: no depende de que nadie abra
-#   la aplicación.
-# · El criterio es EXACTAMENTE el mismo (depuracion.js:esElegibleParaPurga).
+# · La app TAMBIÉN purga por su cuenta:
+#     1) al abrirse, una vez al día por dispositivo;
+#     2) al abrir el Historial, aprovechando la MISMA lectura que ya hace
+#        (así un folio vencido desaparece en cuanto se ve en pantalla, sin
+#        esperar al cooldown de 20 h ni a que nadie reinicie la app).
+#   Este workflow es el mecanismo más robusto: no depende de que nadie abra la
+#   aplicación.
+# · El criterio es EXACTAMENTE el mismo (depuracion.js:esElegibleParaPurga):
+#     paso >= 5  y  7 días (604800000 ms) desde `finalizadoEn`; si esa marca no
+#     existe (folios atrasados de cargas/migraciones previas) se mide por
+#     `creado`. El campo `fecha` (día de recepción) NO interviene.
 #
-# CONFIGURACIÓN (una sola vez, en GitHub):
+# CONFIGURACIÓN (una sola vez, en GitHub) — OBLIGATORIA:
 #   Settings → Secrets and variables → Actions → New repository secret
 #     Nombre : FIREBASE_SERVICE_ACCOUNT
 #     Valor  : el JSON completo de una cuenta de servicio del proyecto
@@ -22,6 +28,12 @@ name: Purga de folios vencidos
 #              (Google Cloud Console → IAM y administración → Cuentas de
 #               servicio → Crear → Claves → JSON.)
 #   Sin ese secreto el workflow falla con un mensaje claro y NO borra nada.
+#
+# IMPORTANTE (despliegue): la purga BORRA folios AJENOS vencidos gracias a
+#   `folioVencido()` en firestore.rules. Si esas reglas aún no están desplegadas
+#   en microinventarios-a7998, los borrados desde la app fallan con
+#   `permission-denied` y en la consola aparece el aviso [purga]. Despliega
+#   primero las reglas:  firebase deploy --only firestore:rules
 # =============================================================================
 on:
   schedule:

@@ -81,6 +81,35 @@ export function hayDiferencia(p) {
   return fact !== recib;
 }
 
+/* ¿Hay que MOSTRAR el campo de MOTIVO de la partida? (Paso 3)
+   El motivo solo tiene sentido cuando la recepción NO cuadra: mientras `recib`
+   esté vacío (todavía no se captura) o `fact === recib`, la caja de texto
+   permanece OCULTA. Se deja como función del contrato —y no como comparación
+   suelta en app.js— para que la pantalla y las pruebas hablen del MISMO
+   criterio que exige el paso (hayDiferencia). */
+export function motivoVisible(p) {
+  return hayDiferencia(p);
+}
+
+/* Texto de motivo que se debe CONSERVAR y MOSTRAR.
+   Problema real: si el usuario ya no tiene diferencia (corrigió `recib` y la
+   partida cuadra), un motivo escrito antes NO debe seguir saliendo en el PDF,
+   en el resumen del Paso 5 ni en el Historial: describiría una incidencia que
+   ya no existe. Con diferencia se conserva lo escrito; sin diferencia el
+   motivo visible queda vacío (el dato tecleado no se destruye en memoria: la
+   pantalla simplemente deja de mostrarlo y normalizar() lo descarta al
+   guardar). */
+export function motivoVigente(p) {
+  if (!p || !hayDiferencia(p)) return "";
+  return String(p.motivo == null ? "" : p.motivo);
+}
+
+/* ¿El comentario del artículo (Paso 4) tiene texto? El comentario NO depende de
+   ninguna diferencia: es una nota libre del verificador. */
+export function tieneComentario(p) {
+  return String((p && p.comentario) || "").trim().length > 0;
+}
+
 /* Recorta un valor a texto de máximo `n` caracteres (sin recortar espacios
    interiores: son datos del usuario). Compartido por app.js y fusion.js para
    que el motivo/comentario que se guarda sea EXACTAMENTE el que validan las

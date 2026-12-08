@@ -19,9 +19,11 @@ import {buscarRegistros, normalizarTexto} from "./busqueda.js";
 import {fusionar,asignarPids,firmar,firma,marcarCampo,CAMPOS_MARCA,requiereConfirmacionDeVaciado} from "./fusion.js";
 /* Contrato ÚNICO de datos (topes, campos, motivo/comentario). Ver esquema.js.
    Antes los topes vivían duplicados en app.js, fusion.js y firestore.rules. */
-import {MAX_PARTIDAS,TOPES,ULTIMO_PASO,textoLimitado,textosPartidaValidos} from "./esquema.js";
-/* Purga automática de folios vencidos (7 días tras finalizar). Ver depuracion.js. */
-import {esElegibleParaPurga} from "./depuracion.js";
+import {MAX_PARTIDAS,TOPES,ULTIMO_PASO,textoLimitado,textosPartidaValidos,motivoVisible,motivoVigente,tieneComentario} from "./esquema.js";
+/* Purga automática de folios vencidos (7 días tras finalizar). Ver depuracion.js.
+   `separarVencidos` se usa para purgar SIN lecturas extra cuando el Historial ya
+   trajo la lista (una sola lectura de Firestore sirve para las dos cosas). */
+import {esElegibleParaPurga,separarVencidos} from "./depuracion.js";
 /* Reporte PDF (extraído de aquí para poder probarlo sin navegador). Ver reporte.js. */
 import {generarReporte, dibujarReporte} from "./reporte.js";
 /* Render del Historial (módulo puro, con pruebas). Ver historial.js. */
@@ -279,34 +281,116 @@ async function leerHistorial(id){
 /* ===== Purga automática de folios vencidos (Fase 4) =====
    Un folio FINALIZADO (paso 5) al que le pasaron 7 días se elimina, siempre y sin
    excepciones. Sin plan de pago no hay Cloud Functions, así que la purga la hace la
-   propia app al abrir (una vez al día por dispositivo) y, opcionalmente, un
-   workflow programado de GitHub Actions con Admin SDK (ver
-   scripts/purgar-folios.mjs). El criterio —qué folio es elegible— vive en
-   depuracion.js y firestore.rules lo replica para permitir el borrado de folios
-   AJENOS vencidos sin abrir una brecha de borrado arbitrario. */
+   propia app al abrir (una vez al día por dispositivo), AL ABRIR EL HISTORIAL
+   (aprovechando la lectura que ya hace) y, opcionalmente, un workflow programado
+   de GitHub Actions con Admin SDK (ver scripts/purgar-folios.mjs). El criterio
+   —qué folio es elegible— vive en depuracion.js y firestore.rules lo replica para
+   permitir el borrado de folios AJENOS vencidos sin abrir una brecha de borrado
+   arbitrario.
+
+   Los borrados de la purga se ANOTAN en `_purgadosVista`: si el folio borrado es
+   el que está abierto en pantalla, la copia en memoria ya no corresponde a nada en
+   el servidor y hay que soltarla (ver soltarFolioPurgado()). */
+const _purgadosVista = new Set();
+
+/* Marca local (localStorage) de la última purga. Solo se escribe cuando la purga
+   concluyó SIN errores: si se guardara también en los fallos, un rechazo de
+   permisos bloquearía los reintentos 20 h y los folios vencidos se quedarían a la
+   vista justo cuando el usuario ya desplegó las reglas y esperaba verlos
+   desaparecer. */
+const CLAVE_PURGA = "purga_vista";
+const ESPERA_PURGA_MS = 20 * 60 * 60 * 1000;
+
+function leerMarcaPurga(){
+  try{ return JSON.parse(localStorage.getItem(CLAVE_PURGA) || "{}") || {}; }
+  catch(err){ return {}; }
+}
+function escribirMarcaPurga(datos){
+  try{ localStorage.setItem(CLAVE_PURGA, JSON.stringify(datos)); }catch(err){ /* modo privado */ }
+}
+
+/* Registra en consola el rechazo de un borrado con su causa REAL. Se lee el código
+   del error normalizado (permission-denied, unavailable…) porque dentro de la
+   transacción de store.remove() el código viaja envuelto en `cause`. */
+function registrarFalloPurga(id, err){
+  const codigo = (err && err.code) || (err && err.cause && err.cause.code) || "";
+  const mensaje = (err && err.message) || (err && err.cause && err.cause.message) || String(err);
+  const pista = codigo === "permission-denied"
+    ? " (las reglas desplegadas aún no permiten folioVencido(): despliega firestore.rules antes de reintentar)"
+    : "";
+  console.warn(`[purga] no se pudo eliminar el folio ${id}: ${codigo || "sin código"} · ${mensaje}${pista}`);
+}
+
+/* Elimina en el servidor los folios YA vencidos de `lista` (la que acaba de traer
+   store.all()). Se comparte entre la purga de arranque y la del Historial para que
+   hagan EXACTAMENTE lo mismo y para no repetir código.
+   Incluye el folio ABIERTO si venció: un folio del Paso 5 ya cumplió su ciclo y la
+   purga no debe perdonarlo por estar en pantalla (antes se excluía con
+   `a.id !== A.id` y ese folio NUNCA se purgaba, que es una de las causas de los
+   folios viejos que seguían apareciendo). Lo que sí se hace es SOLTAR la copia en
+   pantalla (soltarFolioPurgado) para que el autoguardado no la recree.
+   Devuelve { borrados, fallos, ids }. */
+async function borrarVencidos(lista, ahora){
+  const objetivo = (Array.isArray(lista) ? lista : [])
+    .filter(a=>a && a.id && esElegibleParaPurga(a, ahora));
+  const ids = [];
+  let fallos = 0;
+  for(const a of objetivo){
+    /* `sinHistorial: true`: la purga por VENCIMIENTO no deja rastro adicional. El
+       borrado MANUAL del Historial sigue usando store.remove(id), que sí escribe
+       la constancia en `auditorias/{id}/historial` (R2). */
+    try{
+      await store.remove(a.id, { sinHistorial: true });
+      ids.push(a.id);
+      _purgadosVista.add(a.id);
+      soltarFolioPurgado(a.id);
+    }catch(err){
+      fallos++;
+      registrarFalloPurga(a.id, err);
+    }
+  }
+  return { borrados: ids.length, fallos, ids };
+}
+
+/* El folio que estaba abierto acaba de ser purgado (venció). La copia en memoria
+   ya no representa nada del servidor —y el autoguardado intentaría RECREARLO—, así
+   que se suelta: se corta la escucha, se deja el aviso y se abre un folio en blanco.
+   Solo aplica a la vista de captura: en el Historial basta con refrescar la tabla. */
+function soltarFolioPurgado(id){
+  if(!id || vista !== "nueva" || !A || A.id !== id) return false;
+  desuscribirFolio();
+  A = blank();
+  msg = "El folio que tenías abierto cumplió su semana de retención y se eliminó automáticamente. Se abrió uno nuevo.";
+  return true;
+}
+
 async function purgarFoliosVencidos(){
   /* Solo en modo nube y con sesión: en modo local no hay «servidor» que limpiar y
      sin sesión las reglas rechazarían el borrado. */
   if(!cloud || !usuario) return 0;
   const ahora = Date.now();
-  let previa = {};
-  try{ previa = JSON.parse(localStorage.getItem("purga_vista") || "{}") || {}; }catch(err){ previa = {}; }
+  const previa = leerMarcaPurga();
   /* Una vez al día por dispositivo: purgar en cada arranque castigaría la red
-     (una consulta y hasta N borrados) sin aportar nada. */
-  if(typeof previa.en === "number" && ahora - previa.en < 20 * 60 * 60 * 1000) return 0;
+     (una consulta y hasta N borrados) sin aportar nada. La marca SOLO se renueva
+     con una purga completa (ver abajo): un fallo no debe bloquear el reintento. */
+  if(typeof previa.en === "number" && ahora - previa.en < ESPERA_PURGA_MS) return 0;
   let lista;
-  try{ lista = await store.all(); }catch(err){ return 0; }
-  const objetivo = (Array.isArray(lista) ? lista : [])
-    .filter(a=>a && a.id && a.id !== A.id && esElegibleParaPurga(a, ahora));
-  let borrados = 0;
-  for(const a of objetivo){
-    /* `sinHistorial: true`: la purga por VENCIMIENTO no deja rastro adicional. El
-       borrado MANUAL del Historial sigue usando store.remove(id), que sí escribe
-       la constancia en `auditorias/{id}/historial` (R2). */
-    try{ await store.remove(a.id, { sinHistorial: true }); borrados++; }
-    catch(err){ /* sin permiso o red: se reintenta en el siguiente arranque */ }
+  /* Si no se puede leer, NO se marca la purga: hay que reintentarlo en el
+     siguiente arranque (antes se salía en silencio y el fallo se "olvidaba"). */
+  try{ lista = await store.all(); }
+  catch(err){
+    console.warn("[purga] no se pudo leer el historial para purgar: " + ((err && err.message) || err));
+    return 0;
   }
-  try{ localStorage.setItem("purga_vista", JSON.stringify({ en: ahora, borrados })); }catch(err){}
+  const { borrados, fallos } = await borrarVencidos(lista, ahora);
+  if(!fallos){
+    escribirMarcaPurga({ en: ahora, borrados });
+  }else{
+    /* Con errores NO se renueva la marca: el siguiente arranque (o el Historial)
+       vuelve a intentarlo. Se deja constancia de cuándo se intentó, pero sin la
+       ventana de 20 h, para que un rechazo de permisos no oculte los folios. */
+    escribirMarcaPurga(Object.assign({}, previa, { intento: ahora, fallos }));
+  }
   return borrados;
 }
 
@@ -944,6 +1028,9 @@ void puede;
 async function irAPaso(n){
   const paso = Math.min(ULTIMO, Math.max(1, Math.trunc(num(n)) || 1));
   if(!A) return false;
+  /* El panel del comentario está atado al Paso 4: al cambiar de paso se cierra
+     (el texto ya está en `A`, así que no se pierde nada). */
+  if(paso !== 4) cerrarComentario();
   A.paso = paso;
   render();
   /* En el Historial no se captura; sin sesión no hay escritura posible. */
@@ -1071,8 +1158,12 @@ function normalizar(a){
       realBR: realBR,
       /* Textos nuevos por partida (Paso 3 = motivo de la incidencia; Paso 4 =
          comentario discreto). Son OPCIONALES: un documento viejo se normaliza
-         con "" y las reglas lo aceptan así. El tope es el de esquema.js. */
-      motivo:     textoLimitado(p && p.motivo, TOPES.motivo),
+         con "" y las reglas lo aceptan así. El tope es el de esquema.js.
+         El MOTIVO solo se conserva si la partida de verdad tiene diferencia: si
+         `recib` quedó igual que `fact`, un motivo escrito antes describiría una
+         incidencia que ya no existe, y no debe reaparecer en el resumen ni en el
+         PDF (ver esquema.js:motivoVigente). */
+      motivo:     motivoVigente({ fact: cantidad(p && p.fact), recib: cantidad(p && p.recib), motivo: p && p.motivo }).slice(0, TOPES.motivo),
       comentario: textoLimitado(p && p.comentario, TOPES.comentario)
     };
     fila.real = sumarReal(fila);
@@ -1570,18 +1661,24 @@ function paso(n){
     ${filas((p,i)=>`<tr><td><input data-i="${i}" data-k="codigo" aria-label="Código de la partida ${i+1}" value="${esc(p.codigo)}"></td><td><input data-i="${i}" data-k="desc" aria-label="Descripción de la partida ${i+1}" value="${esc(p.desc)}"></td><td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="fact" aria-label="Cantidad facturada de la partida ${i+1}" value="${esc(p.fact)}"></td><td><button class="btn del" data-del="${i}" ${A.partidas.length<2?"disabled":""}>Quitar</button></td></tr>`)}
     </table></div><div class="bar"><button class="btn sec" id="add" ${A.partidas.length>=MAX_PARTIDAS?"disabled":""}>Agregar partida</button>${A.partidas.length>=MAX_PARTIDAS?`<span class="hint">Máximo ${MAX_PARTIDAS} partidas por auditoría.</span>`:""}${botonOtroFolio()}</div>${nav()}`;
   if(n===3) return `<h2>Recepción física</h2><p class="hint">Cuenta lo que realmente llegó, pieza por pieza, y captura la cantidad recibida de cada partida.
-    Si una partida <strong>no cuadra</strong> con lo facturado, escribe el <strong>motivo de la incidencia</strong>:
-    es obligatorio para continuar (si la partida cuadra, no se pide nada).</p>
+    Si una partida <strong>no cuadra</strong> con lo facturado, aparecerá el <strong>motivo de la incidencia</strong>:
+    es obligatorio para continuar (si la partida cuadra, el campo ni se muestra).</p>
     <div class="tw"><table><caption class="sr">Recepción física por partida</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">Facturada</th><th scope="col" class="n">Recibida</th><th scope="col" class="n">Diferencia</th><th scope="col">Motivo de la incidencia</th></tr>
     ${filas((p,i)=>{
-      const dif = hayDiferenciaEsquema(p);
-      /* El cuadro de motivo se pinta SIEMPRE (así no se pierde el foco al teclear),
-         pero solo es exigible —y se resalta— cuando hay diferencia. */
+      /* El campo de motivo SOLO se muestra cuando HAY DIFERENCIA (`recib` ya
+         capturado y distinto de lo facturado). Mientras `recib` esté vacío o la
+         partida cuadre, la caja queda oculta: pedir un motivo que no aplica era
+         ruido y confundía. Al teclear `recib` se muestra/oculta en vivo sin
+         repintar la tabla (ver el manejador de `input`). */
+      const dif = motivoVisible(p);
       return `<tr class="${dif?"hall":""}"><td>${esc(p.codigo)}</td><td>${esc(p.desc)}</td><td class="n">${esc(p.fact)}</td>` +
         `<td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="recib" aria-label="Cantidad recibida de la partida ${i+1}" value="${esc(p.recib)}"></td>` +
         `<td class="n" data-d="${i}">${p.recib===""?"":`<span class="${cls(dR(p))}">${fmt(dR(p))}</span>`}</td>` +
-        `<td><input data-i="${i}" data-k="motivo" maxlength="${TOPE_MOTIVO}" aria-label="Motivo de la incidencia de la partida ${i+1}" aria-required="${dif?"true":"false"}" placeholder="${dif?"Obligatorio: explica la diferencia":"Solo si hay diferencia"}" value="${esc(p.motivo)}">` +
-        `<span class="contador" data-c="${i}" hidden>${esc(String(p.motivo||"").length)}/${TOPE_MOTIVO}</span></td></tr>`;
+        /* Solo se pinta el valor del motivo si sigue habiendo diferencia: un motivo
+           escrito antes, con la partida ya cuadrada, no debe reaparecer (ni en este
+           campo, ni en el resumen, ni en el PDF; ver motivoVigente()). */
+        `<td class="td-motivo" data-m="${i}"${dif?"":" hidden"}><input data-i="${i}" data-k="motivo" maxlength="${TOPE_MOTIVO}" aria-label="Motivo de la incidencia de la partida ${i+1}" aria-required="true" placeholder="Obligatorio: explica la diferencia" value="${esc(motivoVigente(p))}">` +
+        `<span class="contador" data-c="${i}">${esc(motivoVigente(p).length)}/${TOPE_MOTIVO}</span></td></tr>`;
     })}
     </table></div>${navTodos(botonOtroFolio())}`;
   if(n===4) return `<h2>Conteo en anaquel</h2><p class="hint">Lo hace el verificador, por separado de quien recibió la mercancía. Las cantidades esperadas no se muestran para que el conteo sea independiente. Cuenta la existencia de cada código <strong>dividida por ubicación</strong>: las piezas del <strong>Piso de Ventas (PV)</strong> y las de la <strong>Bodega (BR)</strong>; el total se suma solo. El verificador se asigna solo con tu sesión.
@@ -1589,18 +1686,18 @@ function paso(n){
     <div class="grid"><label>Verificador<input value="${esc((usuario&&usuario.email)||A.verificador||"")}" readonly aria-readonly="true" title="Se asigna solo con tu sesión"></label></div>
     <div class="tw"><table><caption class="sr">Conteo en anaquel por partida (PV y BR)</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">PV · Piso de Ventas</th><th scope="col" class="n">BR · Bodega</th><th scope="col" class="n">Total real</th><th scope="col"><span class="sr">Comentario del artículo</span></th></tr>
     ${filas((p,i)=>{
-      const tiene = String(p.comentario||"").trim().length > 0;
+      const tiene = tieneComentario(p);
       return `<tr><td>${esc(p.codigo)}</td><td>${esc(p.desc)}</td>` +
         `<td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="realPV" aria-label="Existencia en Piso de Ventas de la partida ${i+1}" value="${esc(p.realPV)}"></td>` +
         `<td class="n"><input type="number" min="0" step="1" data-i="${i}" data-k="realBR" aria-label="Existencia en Bodega de la partida ${i+1}" value="${esc(p.realBR)}"></td>` +
         `<td class="n" data-t="${i}">${p.real===""?"":esc(p.real)}</td>` +
-        /* Ícono DISCRETO: un 💬 pequeño que despliega el cuadro de comentario.
-           Si ya hay comentario guardado, se marca con un punto (aria-label lo dice). */
-        `<td class="td-com"><button type="button" class="ico-com ${tiene?"on":""}" data-com="${i}" aria-expanded="${tiene?"true":"false"}" aria-controls="com-${i}" title="${tiene?"Ver o editar el comentario":"Agregar un comentario"}">💬<span class="sr">${tiene?"Comentario guardado":"Sin comentario"}</span></button>` +
-        `<div class="com-caja" id="com-${i}" ${tiene?"":"hidden"}><input data-i="${i}" data-k="comentario" maxlength="${TOPE_COMENTARIO}" aria-label="Comentario del artículo ${esc(p.codigo)}" placeholder="Comentario del artículo" value="${esc(p.comentario)}">` +
-        `<span class="contador" data-cc="${i}">${esc(String(p.comentario||"").length)}/${TOPE_COMENTARIO}</span></div></td></tr>`;
+        /* Ícono DISCRETO: un 💬 pequeño que abre el PANEL del comentario. Si ya hay
+           comentario guardado, se marca con un punto (aria-label lo dice). */
+        `<td class="td-com"><button type="button" class="ico-com ${tiene?"on":""}" data-com="${i}" aria-expanded="${comAbierto===i?"true":"false"}" aria-controls="com-panel" title="${tiene?"Ver o editar el comentario":"Agregar un comentario"}">💬<span class="sr">${tiene?"Comentario guardado":"Sin comentario"}</span></button></td></tr>`;
     })}
-    </table></div>${navTodos(botonOtroFolio())}`;
+    </table></div>
+    ${panelComentario()}
+    ${navTodos(botonOtroFolio())}`;
   /* n===5 es AHORA la pantalla de hallazgos: el antiguo paso de captura de SICAR
      desapareció, así que no hay ningún bloque intermedio que devolver aquí. */
   const r=resumen([A]);
@@ -1617,6 +1714,60 @@ function paso(n){
     </table></div>
     <p class="hint">Puedes volver a cualquier paso con la barra de arriba o con <strong>Anterior</strong>: el avance se guarda tal como lo dejes.</p>
     <div class="bar"><button class="btn sec" data-go="4">Anterior</button><span class="row">${botonOtroFolio()}<button class="btn sec" id="compartir" title="Enviar el PDF sin descargarlo">Compartir PDF</button><button class="btn" id="pdf">Descargar PDF</button></span></div>`;
+}
+
+/* ===== Paso 4: panel del comentario por artículo =====
+   POR QUÉ UN PANEL Y NO UN <input> DENTRO DE LA TABLA
+   La versión anterior ponía un `<input>` de una línea dentro de una celda de 44 px
+   (`td-com`). En un móvil eso deja un espacio mínima donde no se ve lo que se
+   escribe, y el cuadro se cerraba solo: al abrirlo únicamente se cambiaba el
+   atributo `hidden` del DOM, así que cualquier re-renderizado (el eco del
+   autoguardado en onSnapshot, por ejemplo) lo hacía desaparecer y expulsaba el
+   foco a media captura.
+
+   Ahora la interfaz es un PANEL a todo el ancho con `<textarea rows="4">`, contador
+   en vivo «X/300», fuente de 16 px (evita el zoom automático de iOS) y un botón
+   explícito *Listo / Cerrar*. El estado `comAbierto` (índice de la partida) vive en
+   memoria: el panel sobrevive a cualquier repintado y SOLO se cierra cuando el
+   usuario pulsa el botón o cambia de paso/folio. */
+let comAbierto = -1;
+
+function panelComentario(){
+  const p = partidasSeguras(A)[comAbierto];
+  if(!p) return "";
+  const texto = String(p.comentario||"");
+  return `<div class="com-panel" id="com-panel" role="group" aria-labelledby="com-titulo">
+    <h3 class="h-tight" id="com-titulo">Comentario del artículo${p.codigo?`: <span class="com-cod">${esc(p.codigo)}</span>`:""}</h3>
+    <p class="hint mb-s">${p.desc?esc(p.desc):"Escribe la nota que quieras dejar de este artículo."}</p>
+    <label class="sr" for="comTexto">Comentario del artículo</label>
+    <textarea id="comTexto" rows="4" maxlength="${TOPE_COMENTARIO}" data-k="comentario" data-i="${comAbierto}" aria-describedby="comCuenta" placeholder="Comentario del artículo (opcional)">${esc(texto)}</textarea>
+    <div class="com-pie">
+      <span class="contador contador-com" id="comCuenta" role="status" aria-live="polite" aria-atomic="true" data-cc="${comAbierto}">${texto.length}/${TOPE_COMENTARIO}</span>
+      <button type="button" class="btn" data-com-cerrar="1">Listo</button>
+    </div>
+  </div>`;
+}
+
+/* Abre/cierra el panel del comentario. Devuelve true si quedó abierto.
+   El estado se guarda en `comAbierto` —no solo en el DOM— para que ningún
+   re-renderizado lo cierre. */
+function alternarComentario(i){
+  const idx = Number(i);
+  comAbierto = (comAbierto === idx) ? -1 : idx;
+  return comAbierto >= 0;
+}
+
+/* Cierra el panel (botón Listo, cambio de paso, cambio de folio). */
+function cerrarComentario(){
+  const estaba = comAbierto >= 0;
+  comAbierto = -1;
+  const panel = document.getElementById("com-panel");
+  if(panel && panel.parentNode) panel.parentNode.removeChild(panel);
+  /* El ícono vuelve a su estado plegado. */
+  document.querySelectorAll('[data-com]').forEach(b=>{
+    if(b && b.setAttribute) b.setAttribute("aria-expanded", "false");
+  });
+  return estaba;
 }
 
 /* ¿Vale la pena guardar lo que hay en pantalla? Misma condición que usa el botón
@@ -1745,6 +1896,8 @@ async function otroFolio(){
    documento estuviera capturado hasta el Paso 4. */
 function elegirAbierto(a){
   if(!a){ msg="Esa auditoría ya no existe. Actualiza el historial."; return renderHist(); }
+  /* Se abre otro folio: el panel del comentario del anterior se cierra. */
+  cerrarComentario();
   A = normalizar(JSON.parse(JSON.stringify(a)));
   vista = "nueva";
   const p = Math.min(ULTIMO, Math.max(1, Math.trunc(num(A.paso))||1));
@@ -1790,6 +1943,21 @@ function puedoPisar(){
   if(vista !== "nueva") return false;
   if(autoguardando) return false;
   return huella(A) === A.hist;
+}
+
+/* ¿El usuario tiene un CAMPO ABIERTO/ENFOCADO mientras captura? Se usa como
+   salvaguarda del repintado: si alguien está escribiendo (el comentario del
+   Paso 4, el motivo del Paso 3 o cualquier cantidad) no se puede reconstruir
+   `#app.innerHTML` porque se cerraría la caja abierta y se perdería el foco.
+   Es deliberadamente conservador: ante la duda, NO se repinta. */
+function campoEnfocado(){
+  if(comAbierto >= 0) return true;
+  try{
+    const el = document.activeElement;
+    if(!el || !el.dataset) return false;
+    /* Campos de partida (data-i numérico) y de cabecera (data-i="c"). */
+    return el.dataset.k !== undefined || el.id === "comTexto";
+  }catch(err){ return false; }
 }
 
 /* Marca de un sello de Firestore, para comparar dos documentos sin depender del
@@ -1843,14 +2011,33 @@ function suscribirFolio(id){
        huella y no por `!folioRemoto` porque tras el primer eco `folioRemoto` ya queda
        fijado: sin esto, el PRIMER cambio ajeno real se confundiría con el eco. */
     const ecoPropio = huella(normalizar(JSON.parse(JSON.stringify(d)))) === huella(A);
+    /* ECO IDÉNTICO DE LO QUE YA ESTÁ EN PANTALLA: NO se repinta.
+       Este es el caso del autoguardado: el usuario escribe, `guardar()` sube el
+       cambio y el servidor devuelve el MISMO documento (enPantalla === A.hist, es
+       decir, lo que hay en pantalla ya es lo confirmado). Antes se reconstruía
+       `#app.innerHTML` igual, y eso cerraba la caja de comentario abierta y
+       expulsaba el foco a media captura. El eco no aporta nada: la pantalla ya
+       muestra ese contenido. Solo se recuerda como último estado del servidor. */
+    const enPantalla = huella(A);
+    if(ecoPropio && enPantalla === A.hist){
+      folioRemoto = d;
+      /* Se corta cualquier autoguardado programado: lo recibido YA está en el
+         servidor (es el eco de la propia escritura). */
+      if(autoguardadoTimer){ clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
+      return;
+    }
+    /* Un comentario (o cualquier campo) abierto/enfocado: no se repinta NADA. El
+       panel del comentario vive en `comAbierto` y el usuario puede tardar minutos
+       en escribir; un repintado por un cambio remoto lo cerraría y perdería el
+       foco. Se adopta el estado remoto y se repintará en el siguiente paso. */
+    if(campoEnfocado()){
+      folioRemoto = d;
+      return;
+    }
     if(puedoPisar()){
       /* Nada local pendiente: se adopta el documento remoto tal cual y se repinta.
          El PASO ya NO se fuerza al máximo: el paso es del usuario (pudo retroceder
          a propósito) y forzarlo aquí deshacía ese retroceso en la pantalla. */
-      /* La copia en pantalla, ANTES de adoptar: sirve para saber si el cambio remoto
-         aporta algo (si es idéntico, es el eco de esta misma pestaña y no hay nada
-         que anunciar, ni siquiera con el correo del propio usuario). */
-      const enPantalla = huella(A);
       A = normalizar(JSON.parse(JSON.stringify(d)));
       A._remoto = JSON.parse(JSON.stringify(d));
       A.hist = huella(A);
@@ -1863,6 +2050,8 @@ function suscribirFolio(id){
       if(enPantalla !== A.hist && esDeOtro(d)){
         msg = `El folio ${A.folio||""} lo actualizó ${d.actualizadoPor||"otra sesión"}: ya ves los últimos cambios.`;
       }
+      /* El panel del comentario se pinta con el texto del documento adoptado
+         (mismo índice): sigue abierto, no se cierra. */
       render();
       /* El eco de esta pestaña NO debe disparar un autoguardado: ya está en el
          servidor (es lo que se acaba de recibir). Sin esto, la descarga inicial de un
@@ -1971,6 +2160,32 @@ async function renderHist(){
     return;
   }
   list = (list||[]).sort((a,b)=>(b.fecha+b.creado).toString().localeCompare((a.fecha+a.creado).toString()));
+  /* PURGA INMEDIATA APROVECHANDO ESTA MISMA LECTURA (sin lecturas extra).
+     Antes la purga solo corría al arrancar y con una ventana de 20 h por
+     dispositivo: si el usuario entraba al Historial después de esa ventana —o si
+     la purga de arranque había fallado por permisos—, seguía VIENDO folios de más
+     de 7 días. Aquí ya tenemos la lista en la mano: lo vencido se elimina del
+     servidor y desaparece de la tabla al instante, sin depender del cooldown.
+     El criterio es el MISMO de siempre (depuracion.js:esElegibleParaPurga). */
+  if(cloud && usuario){
+    const { vencidos } = separarVencidos(list, Date.now());
+    /* El folio ABIERTO también cuenta si venció: borrarVencidos() lo elimina y
+       soltarFolioPurgado() suelta la copia en pantalla (si no, el autoguardado la
+       recrearía). No se excluye: era justo la razón por la que algunos folios
+       viejos no desaparecían nunca. */
+    if(vencidos.length){
+      const { ids } = await borrarVencidos(vencidos, Date.now());
+      if(ids.length){
+        const fuera = new Set(ids);
+        list = list.filter(a=>!fuera.has(a.id));
+        if(Array.isArray(window._list)) window._list = window._list.filter(a=>!fuera.has(a.id));
+        const previa = leerMarcaPurga();
+        /* La marca se deja como "purga hecha" sin castigar el arranque siguiente:
+           los folios vencidos ya no están, así que no hay nada que reintentar. */
+        if(!previa.fallos) escribirMarcaPurga({ en: Date.now(), borrados: ids.length });
+      }
+    }
+  }
   /* Se separa lo que sigue EN CAPTURA de lo terminado: el trabajo a medias es lo
      que hay que retomar, y antes se perdía entre los registros completos. */
   const enCaptura = list.filter(a=>!completa(a));
@@ -2061,14 +2276,14 @@ document.addEventListener("input",e=>{
       const tope = k==="motivo" ? TOPE_MOTIVO : TOPE_COMENTARIO;
       p[k]=String(t.value == null ? "" : t.value).slice(0, tope);
       if(t.value !== p[k]) t.value = p[k];
-      /* Contador visible: "123/300". Se muestra al escribir (la caja del motivo
-         lo lleva oculto hasta que haga falta). */
+      /* Contador visible: "123/300". El del motivo va DENTRO de su celda (que solo
+         existe cuando hay diferencia); el del comentario, en el panel del Paso 4. */
       const cont = document.querySelector(`[data-c="${i}"], [data-cc="${i}"]`);
-      if(cont){ cont.hidden = k==="motivo"; cont.textContent = p[k].length + "/" + tope; }
+      if(cont){ cont.textContent = p[k].length + "/" + tope; }
       /* El ícono del comentario se marca en cuanto hay texto. */
       if(k==="comentario"){
         const ico = document.querySelector(`[data-com="${i}"]`);
-        if(ico) ico.classList.toggle("on", p[k].trim().length > 0);
+        if(ico) ico.classList.toggle("on", tieneComentario(p));
       }
     } else {
       p[k]=t.value;
@@ -2085,14 +2300,32 @@ document.addEventListener("input",e=>{
     }
     /* Diferencia de recepción (Paso 3): si el usuario teclea lo recibido, la fila
        pasa a "con diferencia" y el motivo se vuelve obligatorio. Se refresca la
-       celda de la diferencia y el modo del motivo sin repintar la tabla. */
+       celda de la diferencia y se MUESTRA u OCULTA la caja del motivo sin repintar
+       la tabla: así no se pierde el foco del campo `recib` que se está tecleando.
+       Si la partida vuelve a cuadrar (o se deja vacía), el motivo se esconde y su
+       valor deja de contar (motivoVigente()), de modo que no aparece un motivo
+       residual en el resumen ni en el PDF. */
     if(k==="recib"){
       const c=document.querySelector(`[data-d="${t.dataset.i}"]`);
       if(c) c.innerHTML=p.recib===""?"":`<span class="${cls(dR(p))}">${fmt(dR(p))}</span>`;
       const fila = t.closest ? t.closest("tr") : null;
-      if(fila) fila.classList.toggle("hall", hayDiferenciaEsquema(p));
+      const dif = motivoVisible(p);
+      if(fila) fila.classList.toggle("hall", dif);
+      const celdaMotivo = document.querySelector(`[data-m="${t.dataset.i}"]`);
       const inpMotivo = document.querySelector(`[data-i="${i}"][data-k="motivo"]`);
-      if(inpMotivo) inpMotivo.setAttribute("aria-required", hayDiferenciaEsquema(p) ? "true" : "false");
+      if(celdaMotivo){
+        /* `hidden` en la CELDA (no en el input): al ocultar solo el input quedaría
+           una celda vacía ocupando columna y el hueco se notaría en la tabla. */
+        if(celdaMotivo.hidden === dif) celdaMotivo.hidden = !dif;
+        if(dif && inpMotivo) inpMotivo.setAttribute("aria-required", "true");
+      }
+      if(inpMotivo){
+        /* Al ocultarse la caja se limpia el valor mostrado: el dato tecleado sigue
+           en `p.motivo` por si la diferencia vuelve, pero no se envía al resumen si
+           la partida cuadra (motivoVigente()). */
+        const vigente = motivoVigente(p);
+        if(inpMotivo.value !== vigente) inpMotivo.value = vigente;
+      }
     }
   } else return;
   const s=$("#sig"); if(s) s.disabled=!pasos[A.paso-1].ok(A);
@@ -2318,19 +2551,20 @@ document.addEventListener("click",async e=>{
       if(k>=1 && k<=ULTIMO && k!==A.paso) await irAPaso(k);
       return;
     }
-    /* Ícono discreto de comentario (Paso 4): despliega u oculta la caja de texto
-       del artículo, sin repintar la tabla (no se pierde el foco ni lo tecleado). */
+    /* Ícono discreto de comentario (Paso 4): abre el PANEL del comentario del
+       artículo. El estado se guarda en `comAbierto` (no solo en el DOM), así que
+       ningún re-renderizado lo cierra; y si el panel está cerrado se pinta de una
+       vez sin reconstruir la tabla (no se pierde lo tecleado en PV/BR). */
     if(b.dataset.com!==undefined){
-      const caja = document.getElementById("com-" + b.dataset.com);
-      if(caja){
-        caja.hidden = !caja.hidden;
-        b.setAttribute("aria-expanded", caja.hidden ? "false" : "true");
-        if(!caja.hidden){
-          const inp = caja.querySelector("input");
-          if(inp) inp.focus();
-        }
-      }
-      return;
+      alternarComentario(b.dataset.com);
+      return render();
+    }
+    /* Botón explícito *Listo* del panel del comentario: se cierra y se conserva lo
+       escrito (ya está en `A`). Es el ÚNICO camino que lo cierra, además del
+       cambio de paso o de folio. */
+    if(b.dataset.comCerrar!==undefined){
+      cerrarComentario();
+      return render();
     }
     /* "Ver cambios": historial de auditoría del folio (solo lectura). */
     if(b.dataset.hist){
@@ -2341,7 +2575,13 @@ document.addEventListener("click",async e=>{
       else msg="El límite es "+MAX_PARTIDAS+" partidas por auditoría.";
       return render();
     }
-    if(b.dataset.del){A.partidas.splice(+b.dataset.del,1);return render();}
+    if(b.dataset.del){
+      /* Al quitar una partida los índices se recorren: el panel del comentario
+         apuntaría a otra fila, así que se cierra. */
+      cerrarComentario();
+      A.partidas.splice(+b.dataset.del,1);
+      return render();
+    }
     /* Avanzar de paso: se valida el paso actual (por eso el botón "Guardar y
        continuar" solo se habilita cuando el paso está completo) y se guarda el
        avance. Retroceder es libre y va por data-go. */
@@ -2373,7 +2613,7 @@ document.addEventListener("click",async e=>{
             : "Avance sin guardar todavía: completa fecha, proveedor y folio.");
       return render();
     }
-    if(b.id==="nuevo"){A=blank();msg="";return render();}
+    if(b.id==="nuevo"){ cerrarComentario(); A=blank();msg="";return render();}
     /* Empezar otro folio sin perder el que está en pantalla. Los tres caminos
        comparten el mismo guardado: el borrador se persiste con su propio id, así
        que se pueden llevar varios folios a la vez. */
@@ -2381,11 +2621,12 @@ document.addEventListener("click",async e=>{
       const r = await otroFolio();
       /* Sin avance que guardar y sin pendientes: no hay nada que decidir y se
          responde con la misma acción del botón anterior ("Nueva auditoría"). */
-      if(r === false){ A=blank(); return render(); }
+      if(r === false){ cerrarComentario(); A=blank(); return render(); }
       if(r === "cancelar") return;
       if(r === "nuevo"){
         if(hayAvance(A)){ const ok = await guardar(); if(!ok) return; }
         desuscribirFolio();
+        cerrarComentario();
         A = blank();
         msg = "Empezando en blanco. El folio anterior quedó guardado en el historial.";
         return render();
@@ -2426,6 +2667,7 @@ document.addEventListener("click",async e=>{
         return elegirAbierto(l);
       }
       desuscribirFolio();
+      cerrarComentario();
       A = blank();
       msg = "Folio guardado en el historial. Captura el siguiente: el anterior sigue disponible.";
       return render();
@@ -2576,10 +2818,14 @@ const TOPE_DESC = TOPES.desc, TOPE_CODIGO = TOPES.codigo;
 const TOPE_MOTIVO = TOPES.motivo, TOPE_COMENTARIO = TOPES.comentario;
 
 /* Nota legible de una partida: motivo de la incidencia (Paso 3) y comentario
-   (Paso 4). Se pinta en el Paso 5 y en el Historial. Todo va escapado. */
+   (Paso 4). Se pinta en el Paso 5 y en el Historial. Todo va escapado.
+   El motivo solo aparece si la partida SIGUE sin cuadrar (motivoVigente): un
+   motivo escrito antes de corregir la cantidad no debe leerse como una
+   incidencia que ya no existe. */
 function notaPartida(p){
   const partes = [];
-  if(String((p && p.motivo) || "").trim()) partes.push(`<strong>Motivo:</strong> ${esc(p.motivo)}`);
+  const motivo = motivoVigente(p);
+  if(motivo.trim()) partes.push(`<strong>Motivo:</strong> ${esc(motivo)}`);
   if(String((p && p.comentario) || "").trim()) partes.push(`<em>Comentario:</em> ${esc(p.comentario)}`);
   return partes.join("<br>");
 }

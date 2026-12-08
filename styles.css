@@ -179,12 +179,33 @@ button.ico-com:hover,button.ico-com:focus-visible{opacity:.9;background:var(--ac
 button.ico-com.on{opacity:.85}
 button.ico-com.on::after{content:"";position:absolute;top:2px;right:2px;width:6px;height:6px;
                          border-radius:50%;background:var(--acc)}
-.com-caja{margin-top:4px}
-.com-caja[hidden]{display:none}
-.com-caja input{font-size:14px;padding:5px 7px}
+/* --- Paso 3: la celda del motivo SOLO existe cuando hay diferencia ---
+   Mientras la partida no tiene diferencia (o `recib` aún está vacío) se oculta
+   la celda entera: dejar el input escondido dejaría una columna vacía a la vista. */
+.td-motivo[hidden]{display:none}
+/* --- Paso 4: PANEL del comentario (reemplaza al <input> de 44px) ---
+   Ocupa todo el ancho de la tarjeta, con textarea de 4 renglones y fuente de
+   16 px como mínimo: en móvil se lee lo que se escribe y el navegador no hace
+   zoom automático al enfocar. El botón *Listo* es el único cierre. */
+.com-panel{margin-top:14px;padding:14px;border:1px solid var(--acc);border-left:4px solid var(--acc);
+           border-radius:6px;background:var(--acc2)}
+.com-panel h3{margin:0 0 4px}
+.com-panel .com-cod{font-family:ui-monospace,Consolas,monospace;color:var(--acc)}
+.com-panel textarea{display:block;width:100%;min-height:104px;margin-top:4px;padding:10px 12px;
+                    border:1px solid var(--line);border-radius:4px;font:16px/1.45 Barlow,Arial,sans-serif;
+                    background:#fff;color:var(--ink);resize:vertical}
+.com-panel textarea:focus{outline:2px solid var(--acc);outline-offset:1px}
+.com-pie{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;flex-wrap:wrap}
+.contador-com{text-align:left;font-size:12px;margin:0}
 /* Contador "123/300" del motivo y del comentario. */
 .contador{display:block;font-size:11px;color:var(--mut);text-align:right;margin-top:2px}
 .contador[hidden]{display:none}
+@media (max-width:820px){
+  /* En móvil el panel ocupa todo el ancho disponible y el botón queda grande. */
+  .com-panel{padding:12px;margin-left:0;margin-right:0}
+  .com-panel textarea{font-size:16px;min-height:128px}
+  .com-pie .btn{flex:1 1 120px;min-height:44px}
+}
 /* Nota de incidencia/comentario en el Paso 5. */
 .td-nota{max-width:280px;font-size:13px;line-height:1.35}
 /* Visor del historial de cambios de un folio. */

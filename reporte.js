@@ -49,9 +49,20 @@ function resultadoPartida(p) {
 }
 
 /* Motivo y comentario del artículo en una sola celda legible. Devuelve "" si la
-   partida no tiene ninguno (documentos viejos), para no ensuciar la tabla. */
+   partida no tiene ninguno (documentos viejos), para no ensuciar la tabla.
+   El MOTIVO solo se imprime si la partida de verdad NO cuadra: si el usuario
+   corrigió lo recibido y quedó igual a lo facturado, el motivo viejo ya no
+   describe ninguna incidencia y no debe salir en el PDF (mismo criterio que
+   esquema.js:motivoVigente y que la pantalla del Paso 5). */
 export function notaDePartida(p) {
-  const motivo = String((p && p.motivo) || "").trim();
+  const cuadra = (() => {
+    const num = (v) => (v === "" || v == null ? null : Number(v));
+    const fact = num(p && p.fact);
+    const recib = num(p && p.recib);
+    if (fact == null || recib == null) return true;   /* sin capturar: no hay incidencia */
+    return fact === recib;
+  })();
+  const motivo = cuadra ? "" : String((p && p.motivo) || "").trim();
   const comentario = String((p && p.comentario) || "").trim();
   if (!motivo && !comentario) return "";
   const partes = [];
