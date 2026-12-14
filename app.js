@@ -16,7 +16,7 @@ import {firebaseConfig} from "./firebase-config.js";
 import {buscarRegistros, normalizarTexto} from "./busqueda.js";
 /* Política de FUSIÓN para el trabajo simultáneo: varios usuarios pueden capturar
    el MISMO folio y la escritura no debe pisar el trabajo del otro. Ver fusion.js. */
-import {fusionar,asignarPids,firmar,firma,marcarCampo,CAMPOS_MARCA,requiereConfirmacionDeVaciado} from "./fusion.js";
+import {fusionar,fusionarPantalla,marcasPendientes,asignarPids,firmar,firma,marcarCampo,CAMPOS_MARCA,requiereConfirmacionDeVaciado,dispositivoDe} from "./fusion.js";
 /* Contrato ÚNICO de datos (topes, campos, motivo/comentario). Ver esquema.js.
    Antes los topes vivían duplicados en app.js, fusion.js y firestore.rules.
    Desde aquí también sale la REGLA de qué folio está terminado (folioTerminado)
@@ -467,6 +467,29 @@ async function verHistorial(id){
   d.showModal();
 }
 
+/* ===== Identificador INTERNO del dispositivo =====
+   Todas las personas trabajan con la MISMA cuenta (refaccionariahepa@gmail.com),
+   así que el correo NO sirve para distinguir quién cambió un folio: el correo de
+   cualquier guardado es el mismo. Cada navegador/dispositivo tiene su propio ID
+   interno, generado una vez y guardado en localStorage para que sobreviva recargas.
+   Se escribe en el campo normal `dispositivoId` del documento (lo sella
+   fusión/store.save) y NUNCA se usa para iniciar sesión ni cambia quién tiene
+   acceso. Si localStorage está bloqueado, el ID vive solo en memoria (la sesión
+   actual). */
+const CLAVE_DISPOSITIVO = "dispositivo_id";
+let _idDispositivoMemoria = "";
+function idDispositivo(){
+  if(_idDispositivoMemoria) return _idDispositivoMemoria;
+  let v = "";
+  try{ v = localStorage.getItem(CLAVE_DISPOSITIVO) || ""; }catch(err){ v = ""; }
+  if(!/^dsp_[a-z0-9]{4,}$/.test(v)){
+    v = "dsp_" + uid() + Math.random().toString(36).slice(2, 10);
+    try{ localStorage.setItem(CLAVE_DISPOSITIVO, v); }catch(err){ /* modo privado: solo memoria */ }
+  }
+  _idDispositivoMemoria = v;
+  return v;
+}
+
 const store = {
   async all(){
     if(!cloud) return JSON.parse(localStorage.getItem(COL)||"[]");
@@ -494,7 +517,7 @@ const store = {
     /* Modo local (sin config de Firebase): no hay otro dispositivo con el que
        fusionar, así que se guarda tal cual… pero SIN las marcas de fusión
        (`_m`/`_fb`), igual que en modo nube: son estado interno, no datos. */
-    if(!cloud){ const l=await this.all(); const doc0=limpiarMarcas(a); const i=l.findIndex(x=>x.id===doc0.id); i<0?l.push(doc0):l[i]=doc0; localStorage.setItem(COL,JSON.stringify(l)); return; }
+    if(!cloud){ const l=await this.all(); const doc0=limpiarMarcas(Object.assign({}, a, {dispositivoId: idDispositivo()})); const i=l.findIndex(x=>x.id===doc0.id); i<0?l.push(doc0):l[i]=doc0; localStorage.setItem(COL,JSON.stringify(l)); return; }
     const por = (usuario && usuario.email) || a.email || "";
     /* Vaciado destructivo (hallazgo B): si el cambio deja `folio` y `proveedor`
        vacíos sobre un folio que SÍ los tenía, se aborta con un mensaje claro en
@@ -506,8 +529,9 @@ const store = {
       err.code = CODIGO_VACIADO;
       throw err;
     }
+    let escrito = null;
     try{
-      await conLimite(runTransaction(db, async tx=>{
+      const __r = await conLimite(runTransaction(db, async tx=>{
         const ref = doc(db,COL,a.id);
         const snap = await tx.get(ref);
         /* El fusor trabaja con objetos planos: se convierte el documento leído
@@ -525,7 +549,11 @@ const store = {
         }
         /* `_m` (qué campos tocó el usuario) es estado de FUSIÓN: se pasa a
            `fusionar()` y se descarta al escribir. Nunca debe llegar a Firestore. */
-        const docFinal = fusionar(remoto, a, { por, en: Date.now() });
+        /* `dispositivo: idDispositivo()` sella el campo normal `dispositivoId` con
+           el ID interno de ESTE dispositivo (nunca el heredado del remoto). Es lo
+           que permite a los demás saber que el cambio vino "de otro dispositivo"
+           aunque todos usen el mismo correo. */
+        const docFinal = fusionar(remoto, a, { por, en: Date.now(), dispositivo: idDispositivo() });
         /* El sello de tiempo se escribe como sentinela del SERVIDOR: no se puede
            falsificar ni reutilizar el de una lectura anterior. */
         docFinal.actualizadoEn = serverTimestamp();
@@ -541,8 +569,13 @@ const store = {
            historial falla pero el folio se guarda igual: perder una entrada del
            historial nunca debe costar el conteo. Por eso va en su propio try. */
         try{ registrarCambio(tx, ref, remoto, limpio, por); }catch(errHist){ void errHist; }
+        escrito = JSON.parse(JSON.stringify(limpio));
         tx.set(ref, limpio);
+        return escrito;
       }), 15000, "guardar");
+      /* El SDK devuelve lo que la transacción retornó; si no, se usa lo capturado. */
+      if(__r) escrito = __r;
+
 
     }catch(err){
       badgeError();
@@ -591,6 +624,10 @@ const store = {
       fallo.cause = err;
       throw fallo;
     }
+    /* Devuelve el documento EXACTO que quedó en el servidor (sin `_m`/`_fb`): quien
+       guarda lo usa como su nueva BASE confirmada, para no confundir su propio eco
+       en vivo con un cambio de otro dispositivo. */
+    return escrito;
   },
   /* Elimina un folio con SOFT DELETE (R2): antes de borrar se marca en el
      documento quién lo elimina y cuándo, y esa marca queda en el historial. Así
@@ -1341,8 +1378,9 @@ async function guardar(){
      rechazo de las reglas (folio de otra cuenta) salía del manejador async como
      "Uncaught (in promise)" y el usuario no veía nada. El motivo se traduce y se
      deja en el estado del autoguardado, que es lo que pinta el indicador. */
+  let escrito = null;
   try{
-    await store.save(JSON.parse(JSON.stringify(A)));
+    escrito = await store.save(JSON.parse(JSON.stringify(A)));
   /* `store.save()` ya tradujo el fallo a un mensaje en español (red, permisos,
      cuota, etc.). Envolverlo añade ruido y oculta la causa: el usuario ve
      "No se pudo guardar: <otro mensaje largo>" y no sabe si es red o permisos.
@@ -1385,13 +1423,33 @@ async function guardar(){
      poder distinguir después un folio NUEVO (que aún no existe: el primer guardado
      lo crea) de uno que EXISTÍA y fue eliminado (ver store.save()). */
   marcarGuardado();
-  /* Se recuerda la huella de lo que acaba de quedar a salvo: es lo que apaga el
-     aviso de "Avance todavía sin guardar" y lo que evita ofrecer guardar dos veces
-     el mismo folio al pulsar "Empezar otro folio". */
-  A.hist = huella(A);
-  /* Las bajas ya viajaron al documento: se limpian del estado local para no
-     reenviarlas en cada guardado ni dejar crecer la lista sin fin. */
-  if(A.borradas && A.borradas.length) delete A.borradas;
+  /* BASE confirmada = el documento exacto que dejó el servidor (con su `rev` y el
+     `dispositivoId` propio). Es contra lo que se compara un cambio remoto para no
+     confundir el ECO del propio autoguardado con un cambio de otro dispositivo. Si
+     el guardado no devolvió documento (modo local), se refirma la pantalla. */
+  if(escrito){
+    A._base = JSON.parse(JSON.stringify(escrito));
+    A._remoto = JSON.parse(JSON.stringify(escrito));
+  }else{
+    const copia = limpiarMarcas(A);
+    delete copia._fb;
+    A._base = copia;
+    A._remoto = JSON.parse(JSON.stringify(copia));
+  }
+  /* La firma de "ya guardado" (`_fb`) va de lo que quedó CONFIRMADO (la base). */
+  A._fb = firma(A._base);
+  /* Si el servidor devolvió algo DISTINTO a lo que quedó en pantalla (p. ej. una
+     fusión trajo una partida de otro dispositivo a mitad de la escritura), la
+     huella confirmada es la del SERVIDOR y la pantalla sigue marcando pendiente
+     hasta que el siguiente autoguardado la suba (y al fusionar en pantalla no se
+     re-aplica lo ya confirmado). Si NO hubo reconciliación (mismo contenido; es el
+     caso normal), las bajas ya viajaron y se limpian ANTES de fijar la huella,
+     porque la huella de la pantalla se calcula igual que en `hist` tras guardar. */
+  const baseIgual = escrito && huella(normalizar(JSON.parse(JSON.stringify(escrito)))) === huella(A);
+  if(baseIgual && A.borradas && A.borradas.length) delete A.borradas;
+  /* Se recuerda la huella de lo que acaba de quedar a salvo (en pantalla si el
+     servidor devolvió lo mismo; si no, la del servidor, seguida de lo pendiente). */
+  A.hist = escrito ? huella(normalizar(JSON.parse(JSON.stringify(escrito)))) : huella(A);
   /* Si hubo que descartar filas sobrantes, se informa: el guardado fue exitoso
      pero incompleto, y el usuario debe saberlo. */
   if(avisoLimite) msg = "Se guardaron las primeras " + MAX_PARTIDAS + " partidas: el límite por auditoría es " + MAX_PARTIDAS + ". Las demás no se almacenaron.";
@@ -1520,12 +1578,14 @@ function marcarPartida(i, campo){
 /* Copia sin marcas de fusión, para el modo local y para el respaldo de emergencia:
    `_m` y `_fb` son estado interno, nunca deben viajar ni quedar en localStorage.
    `_remoto` es la foto del último documento del servidor (solo para detectar el
-   vaciado destructivo): tampoco se persiste. */
+   vaciado destructivo y fusionar en pantalla): tampoco se persiste. `_base` es la
+   copia confirmada en el servidor (ver fusionarPantalla): tampoco se persiste. */
 function limpiarMarcas(a){
   const d = firmar(a);
   d._fb = a && a._fb;
   delete d._m;
   delete d._remoto;
+  delete d._base;
   return d;
 }
 
@@ -1558,14 +1618,51 @@ function textoIndicador(){
   return "";
 }
 
-/* Aviso "lo editó otro usuario": se muestra dentro de la barra del paso, junto al
-   indicador de guardado. Es solo informativo: no interrumpe ni pierde el foco. */
+/* Aviso "Actualizado desde otro dispositivo": se muestra dentro de la barra del
+   paso, junto al indicador de guardado. Es solo informativo: no interrumpe ni
+   pierde el foco. Todas las personas usan la MISMA cuenta, así que el aviso NO
+   nombra a nadie (el correo sería el mismo): dice que el cambio vino de otro
+   dispositivo. Se apaga solo a los pocos segundos (ver avisoRemotoTemporal). */
+const AVISO_OTRO_DISPOSITIVO = "Actualizado desde otro dispositivo";
 function avisoRemoto(){
   /* El folio eliminado tiene prioridad: es el aviso más importante (el guardado
      está detenido) y no debe quedar oculto por el de "editado por otro". */
   if(encontrado) return `<span class="guardado gr" role="status">${AVISO_FOLIO_BORRADO}</span>`;
   if(!editadoPor) return "";
-  return `<span class="guardado gr" role="status" title="Otro dispositivo actualizó este folio. Al guardar, los cambios se unen.">✎ Editado por ${esc(editadoPor)}</span>`;
+  return `<span class="guardado gk" role="status" title="Otro dispositivo actualizó este folio. Al guardar, los cambios se unen.">✎ ${AVISO_OTRO_DISPOSITIVO}</span>`;
+}
+
+/* ===== Aviso TRANSITORIO de cambio remoto (sin tocar #app) =====
+   Antes, al adoptar un documento que había cambiado en otro dispositivo se ponía
+   `msg` y se llamaba a render(): eso reconstruía TODO #app (perdía foco, cursor y
+   teclado móvil, y cerraba el panel del comentario). Ahora el aviso vive en un
+   nodo fijo FUERA de #app (`#aviso-remoto`), con aria-live, que aparece y se
+   apaga solo: la pantalla de captura no se repinta. Mientras el aviso está
+   visible, la barra del paso también lo muestra (`avisoRemoto()`). */
+let _avisoRemotoTimer = null;
+function avisoRemotoTemporal(texto){
+  editadoPor = texto || AVISO_OTRO_DISPOSITIVO;
+  actualizarIndicador();
+  const el = document.getElementById("aviso-remoto");
+  if(el){
+    el.textContent = "✎ " + (texto || AVISO_OTRO_DISPOSITIVO);
+    el.hidden = false;
+    el.classList.add("on");
+  }
+  if(_avisoRemotoTimer) clearTimeout(_avisoRemotoTimer);
+  _avisoRemotoTimer = setTimeout(()=>{
+    _avisoRemotoTimer = null;
+    editadoPor = "";
+    const e2 = document.getElementById("aviso-remoto");
+    if(e2){ e2.classList.remove("on"); e2.hidden = true; e2.textContent = ""; }
+    actualizarIndicador();
+  }, 4000);
+}
+function limpiarAvisoRemoto(){
+  if(_avisoRemotoTimer){ clearTimeout(_avisoRemotoTimer); _avisoRemotoTimer = null; }
+  editadoPor = "";
+  const el = document.getElementById("aviso-remoto");
+  if(el){ el.classList.remove("on"); el.hidden = true; el.textContent = ""; }
 }
 
 /* Al abrir la app tras un cierre inesperado, si quedó un borrador local con avance
@@ -1634,6 +1731,11 @@ async function recuperarBorradorAsync(){
     msg = esNuevo
       ? `Se recuperó${nombre} como folio NUEVO (el original ya no existía).`
       : `Se recuperó${nombre} tal como quedó.`;
+    /* El borrador recuperado es un folio EN PANTALLA: también se escucha en vivo
+       (suscribirFolio se llama en render(), abajo). La BASE confirmada es la copia
+       recuperada (el ID de dispositivo del borrador NO se confía: al guardar se
+       sella el de este dispositivo). */
+    A._base = JSON.parse(JSON.stringify(limpiarMarcas(A)));
     /* (4) Se intenta subir de inmediato: el respaldo local ya no es la única copia.
        guardar() no lanza; si falla, el aviso queda en el indicador de guardado. */
     if(!encontrado) Promise.resolve().then(()=>guardar()).then(actualizarIndicador, ()=>{});
@@ -1661,6 +1763,14 @@ async function folioExisteEnServidor(id){
 /* ===== Render ===== */
 function render(){
   if(cloud && !usuario) return; /* sin sesión no se pinta nada */
+  /* ESCUCHA EN VIVO DE TODO FOLIO EN PANTALLA: no solo los abiertos desde el
+     Historial. Un folio NUEVO (desde su primer guardado), reabierto o recuperado
+     de un borrador queda escuchado mientras esté en la vista de captura; si se
+     abre otro folio, `suscribirFolio()` (idempotente) cambia la escucha. Así los
+     cambios de otro dispositivo (y la creación del folio por otro) llegan al
+     instante. En el Historial no hay folio en pantalla: `desuscribirFolio()` lo
+     corta quien entra al Historial (ver los botones nHist/nueva). */
+  if(vista === "nueva" && A && A.id) suscribirFolio(A.id);
   /* Se autocompleta el verificador ANTES de pintar: al entrar (o reentrar) al Paso 4
      el campo ya muestra el correo de la sesión, aunque el usuario no escriba nada.
      Solo actúa si está vacío, así no pisa un valor ya guardado. */
@@ -1894,6 +2004,10 @@ function cerrarComentario(){
   document.querySelectorAll('[data-com]').forEach(b=>{
     if(b && b.setAttribute) b.setAttribute("aria-expanded", "false");
   });
+  /* Al cerrar el panel, el campo ya no tiene el foco: se refresca la vista con
+     los valores del modelo (incluido lo que haya llegado de otro dispositivo
+     mientras el panel estaba abierto). */
+  if(estaba) refrescarEnfocado();
   return estaba;
 }
 
@@ -2030,8 +2144,11 @@ function elegirAbierto(a){
   const p = Math.min(ULTIMO, Math.max(1, Math.trunc(num(A.paso))||1));
   A.paso = p;
   /* Se recuerda el documento del servidor tal como llegó: sirve para detectar un
-     vaciado destructivo (folio y proveedor vacíos a la vez) antes de escribir. */
+     vaciado destructivo (folio y proveedor vacíos a la vez) antes de escribir.
+     También es la BASE confirmada para la fusión de pantalla: el primer eco de la
+     escucha (idéntico) no se muestra como cambio de otro dispositivo. */
   A._remoto = JSON.parse(JSON.stringify(a));
+  A._base = JSON.parse(JSON.stringify(a));
   /* Todo lo que venga del servidor está ya a salvo: la huella parte de aquí para
      que el autoguardado no reescriba lo mismo ni dispare un aviso de cambios. */
   A.hist = huella(A);
@@ -2048,15 +2165,17 @@ function elegirAbierto(a){
   return render();
 }
 
-/* ===== Trabajo simultáneo: escucha en vivo del folio abierto =====
+/* ===== Trabajo simultáneo: escucha en vivo del folio EN PANTALLA =====
    Con la fusión por transacción (store.save()) ya no se pierde el trabajo del otro,
    pero sin esto el usuario de este dispositivo seguiría viendo datos viejos hasta
    recargar. onSnapshot avisa al instante de los cambios remotos.
+   La escucha se abre para TODO folio en pantalla (nuevo desde su primer guardado,
+   reabierto desde el Historial o recuperado de un borrador): ver render().
 
    Regla de oro: NUNCA se pisa lo que el usuario está tecleando. Si aquí hay
-   cambios sin guardar (o una escritura en curso), el documento remoto NO se
-   vuelca en pantalla; solo se avisa con un indicador discreto. El guardado local,
-   al fusionar, terminará incorporando lo del otro sin perder nada. */
+   cambios sin guardar (o una escritura en curso), el documento remoto se FUSIONA
+   en pantalla (fusionarPantalla) y se pinta SOLO campo por campo, sin tocar el que
+   tiene el cursor. El guardado local, al fusionar, incorpora lo del otro igual. */
 let _folioId = null;        /* id del folio escuchado (null = ninguno) */
 let _cancelarFolio = null;  /* función para cancelar la escucha anterior */
 let folioDesconocido = false; /* el folio escuchado todavía NO existe en el servidor
@@ -2064,19 +2183,21 @@ let folioDesconocido = false; /* el folio escuchado todavía NO existe en el ser
                                  existe, es que otro dispositivo lo creó. */
 let folioRemoto = null;     /* último documento recibido del servidor */
 
-/* Un folio se pisa solo si NO hay nada local pendiente. `autoguardando` cubre la
-   escritura en vuelo y `huella(A) === A.hist` significa "no hay cambios nuevos". */
+/* ¿El folio en pantalla ya está al día con el servidor (nada pendiente de aquí)?
+   Se conserva como utilidad pública de la escucha en vivo; la decisión de repintar
+   completo o solo campo por campo está en `hayPendienteLocal()`/`aplicarRemoto()`. */
 function puedoPisar(){
   if(vista !== "nueva") return false;
   if(autoguardando) return false;
-  return huella(A) === A.hist;
+  return !hayPendienteLocal(A);
 }
 
 /* ¿El usuario tiene un CAMPO ABIERTO/ENFOCADO mientras captura? Se usa como
    salvaguarda del repintado: si alguien está escribiendo (el comentario del
    Paso 4, el motivo del Paso 3 o cualquier cantidad) no se puede reconstruir
    `#app.innerHTML` porque se cerraría la caja abierta y se perdería el foco.
-   Es deliberadamente conservador: ante la duda, NO se repinta. */
+   El contenido remoto SÍ se actualiza (ver aplicarRemoto/pintarCamposFusionados):
+   solo el campo con el cursor se deja para cuando pierda el foco. */
 function campoEnfocado(){
   if(comAbierto >= 0) return true;
   try{
@@ -2085,6 +2206,29 @@ function campoEnfocado(){
     /* Campos de partida (data-i numérico) y de cabecera (data-i="c"). */
     return el.dataset.k !== undefined || el.id === "comTexto";
   }catch(err){ return false; }
+}
+
+/* ¿Hay ALGO tecleado aquí que todavía no está confirmado en el servidor? True si
+   la pantalla difiere de la BASE confirmada (lo último que el servidor devolvió) o
+   si hay campos marcados (`_m`) sin confirmar. Un campo que solo TIENE el foco y
+   NO se ha modificado (el usuario pasó con Tab o abrió el panel del comentario)
+   NO cuenta como pendiente: lo que llegue de otro dispositivo debe verse en ese
+   campo, aunque el foco esté en él (y al salir, el valor queda como se ve).
+   Esto es lo que garantiza que nunca se vuelva a guardar un valor viejo que solo
+   estaba en pantalla. Se usa como salvaguarda del repintado. */
+function hayPendienteLocal(a){
+  a = a || A;
+  if(!a) return false;
+  if(autoguardando) return true;
+  const base = a._base || null;
+  if(base){
+    if(huella(a) !== huella(base)) return true;
+  }else if(huella(a) !== a.hist){
+    return true;
+  }
+  const pend = marcasPendientes(a, base);
+  if(pend.cabecera && pend.cabecera.length) return true;
+  return Object.keys(pend.partidas || {}).length > 0;
 }
 
 /* Marca de un sello de Firestore, para comparar dos documentos sin depender del
@@ -2102,16 +2246,170 @@ function marcaSello(d){
   return String(v);
 }
 
-/* ¿Este cambio remoto lo hizo otra persona? Se compara con el correo de la sesión. */
+/* ¿Este cambio remoto lo hizo OTRO DISPOSITIVO? Se compara el identificador
+   INTERNO del dispositivo que guardó (`dispositivoId`, campo normal del documento)
+   con el de este navegador. NO se compara el correo: todas las personas usan la
+   misma cuenta, así que el correo de cualquier guardado es el mismo.
+   · Folios viejos SIN `dispositivoId`: no se puede atribuir a este dispositivo,
+     así que se tratan como "de otro" (si el contenido es distinto, se avisa). */
 function esDeOtro(d){
-  const quien = (d && d.actualizadoPor) || "";
-  return !!quien && !!usuario && quien !== usuario.email;
+  const disp = dispositivoDe(d);
+  if(!disp) return true;
+  return disp !== idDispositivo();
 }
 
 function indicarRemoto(d){
-  /* `actualizadoPor` es lo que aparece: da contexto humano, no un id opaco. */
-  editadoPor = (d && d.actualizadoPor) || "otra sesión";
+  /* Todas las personas comparten la cuenta: el aviso NO nombra a nadie, dice que
+     el cambio vino de otro dispositivo. Es transitorio y no repinta #app. */
+  void d;
+  avisoRemotoTemporal(AVISO_OTRO_DISPOSITIVO);
+}
+
+/* Pinta EN PANTALLA lo que quedó tras fusionar con un documento remoto, SIN
+   reconstruir #app: solo cambia el `value` de los campos que NO están enfocados
+   (el que tiene el cursor/teclado no se toca nunca) y refresca las celdas
+   derivadas (real, diferencia, motivo, íconos, barra de avance, botón). Así el
+   cambio del otro dispositivo se ve al instante sin perder foco ni cursor. */
+function pintarCamposFusionados(){
+  if(vista !== "nueva") return;
+  const activo = (()=>{ try{ return document.activeElement; }catch(err){ return null; } })();
+  const esActivo = (el)=> !!(el && activo && (el === activo || (el.contains && activo.contains && el.contains(activo))));
+  const ponValor = (el, v)=>{
+    if(!el || esActivo(el)) return;
+    const s = v == null ? "" : String(v);
+    if(el.value !== s) el.value = s;
+  };
+  CAMPOS_CABECERA.forEach(k=>{
+    ponValor(document.querySelector(`[data-i="c"][data-k="${k}"]`), A[k]);
+  });
+  partidasSeguras(A).forEach((p,i)=>{
+    CAMPOS_MARCA.partida.forEach(k=>{
+      const el = document.querySelector(`[data-i="${i}"][data-k="${k}"]`);
+      if(!el) return;
+      ponValor(el, k === "motivo" ? motivoVigente(p) : p[k]);
+    });
+    const celdaReal = document.querySelector(`[data-t="${i}"]`);
+    if(celdaReal) celdaReal.textContent = p.real === "" ? "" : p.real;
+    const celdaDif = document.querySelector(`[data-d="${i}"]`);
+    if(celdaDif) celdaDif.innerHTML = p.recib === "" ? "" : `<span class="${cls(dR(p))}">${fmt(dR(p))}</span>`;
+    const celdaMotivo = document.querySelector(`[data-m="${i}"]`);
+    const dif = motivoVisible(p);
+    if(celdaMotivo) celdaMotivo.hidden = !dif;
+    const inpMotivo = document.querySelector(`[data-i="${i}"][data-k="motivo"]`);
+    if(inpMotivo){
+      ponValor(inpMotivo, motivoVigente(p));
+      if(dif) inpMotivo.setAttribute("aria-required", "true");
+    }
+    const ico = document.querySelector(`[data-com="${i}"]`);
+    if(ico) ico.classList.toggle("on", tieneComentario(p));
+    const contMot = document.querySelector(`[data-c="${i}"]`);
+    if(contMot) contMot.textContent = String(motivoVigente(p)).length + "/" + TOPE_MOTIVO;
+    const contCom = document.querySelector(`[data-cc="${i}"]`);
+    if(contCom) contCom.textContent = String(p.comentario || "").length + "/" + TOPE_COMENTARIO;
+  });
+  const com = document.getElementById("comTexto");
+  if(com && comAbierto >= 0 && comAbierto < partidasSeguras(A).length){
+    const p = partidasSeguras(A)[comAbierto];
+    const vigente = p ? String(p.comentario || "") : "";
+    if(!esActivo(com) && com.value !== vigente) com.value = vigente;
+    const cc = document.getElementById("comCuenta");
+    if(cc) cc.textContent = String(com.value || "").length + "/" + TOPE_COMENTARIO;
+  }
+  const s = document.getElementById("sig");
+  if(s) s.disabled = !pasos[A.paso-1].ok(A);
+  actualizarBarraAvance();
   actualizarIndicador();
+}
+
+/* Aplica a la pantalla de captura un documento REMOTO que NO es eco de lo que ya
+   estaba confirmado aquí:
+     1) fusionarPantalla(): se ve lo del otro dispositivo y lo tecleado aquí que
+        aún no está confirmado NO se pierde;
+     2) la BASE pasa a ser el remoto y `hist` su huella: lo confirmado no cuenta
+        como "cambio sin guardar";
+     3) se pinta: con foco o con campos pendientes se actualiza campo por campo
+        (pintarCamposFusionados) y el campo con el cursor no se toca; si no hay
+        foco ni pendientes, render() completo;
+     4) aviso transitorio "Actualizado desde otro dispositivo" (sin `msg` que
+        reconstruya #app ni mueva el foco). */
+function aplicarRemoto(d){
+  const antesHuella = huella(A);
+  const stepAntes = A.paso;
+  const remoto = normalizar(JSON.parse(JSON.stringify(d)));
+  const base = A._base || null;
+  const enfocado = campoEnfocado();
+  /* Con un campo abierto (o el panel del comentario) NO se cambia de paso: eso
+     reconstruiría la pantalla y cerraría lo que se está escribiendo. Tampoco se
+     cambia de paso si hay cambios propios sin confirmar: la pantalla se quedaría
+     en otro paso con lo tecleado "a medias". El paso del otro se verá al salir
+     del campo o cuando se guarde lo de aquí. */
+  const hayPendAntes = hayPendienteLocal(A);
+  const fusionado = fusionarPantalla(remoto, A, base, { por: (usuario && usuario.email) || "", en: Date.now(), dispositivo: idDispositivo(), pasoFijo: (enfocado || hayPendAntes) ? A.paso : null });
+  /* El sello del SERVIDOR manda: al guardar, fusionar() verá el remoto más nuevo. */
+  fusionado.actualizadoEn = d && d.actualizadoEn;
+  fusionado.actualizado = d && d.actualizado;
+  fusionado.actualizadoPor = d && d.actualizadoPor;
+  fusionado.rev = remoto.rev;
+  if(remoto.id) fusionado.id = remoto.id;
+  if(remoto.uid) fusionado.uid = remoto.uid;
+  if(remoto.email) fusionado.email = remoto.email;
+  if(remoto.creado) fusionado.creado = remoto.creado;
+  /* Estado interno: marcas propias y foto del servidor confirmada. */
+  fusionado._m = A._m;
+  fusionado._fb = A._fb;
+  fusionado._remoto = JSON.parse(JSON.stringify(d));
+  fusionado._base = JSON.parse(JSON.stringify(remoto));
+  const deOtro = esDeOtro(d);
+  /* `hayPend`: ¿queda algo tecleado aquí sin confirmar DESPUÉS de fusionar? Un
+     campo que solo tiene el foco NO es pendiente (no se tocó): el valor remoto se
+     muestra en el modelo y, si el campo está enfocado, se pinta al salir de él
+     (ver `refrescarEnfocado`). */
+  A = fusionado;
+  A.hist = huella(remoto);
+  folioRemoto = d;
+  const hayPend = hayPendienteLocal(A);
+  const cambiaAlgo = antesHuella !== huella(remoto) || stepAntes !== remoto.paso;
+  if(!enfocado && !hayPend){
+    render();
+  }else{
+    pintarCamposFusionados();
+  }
+  if(deOtro && cambiaAlgo) indicarRemoto(d);
+  if(!hayPend && autoguardadoTimer){ clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
+  actualizarIndicador();
+}
+
+/* El campo que TIENE el cursor no se sobrescribe mientras se escribe. Si mientras
+   está enfocado llegó un valor de otro dispositivo (que ya se muestra en los demás
+   campos y está en el modelo `A`), esto lo pinta EN CUANTO el campo deja de ser el
+   activo (al salir de él con Tab o clic, al cambiar de paso o al cerrar el panel
+   del comentario). Se llama en los eventos `focusout`/`change` y al cerrar el
+   panel, así que lo que se ve al salir es exactamente lo que está en `A` — y al
+   guardar nunca se reenvía el valor viejo que solo estaba en pantalla. */
+function refrescarEnfocado(){
+  if(vista !== "nueva" || !A) return;
+  const activo = (()=>{ try{ return document.activeElement; }catch(err){ return null; } })();
+  const esActivo = (el)=> !!(el && activo && (el === activo || (el.contains && activo.contains && el.contains(activo))));
+  const ponValor = (el, v)=>{
+    if(!el || esActivo(el)) return;
+    const s = v == null ? "" : String(v);
+    if(el.value !== s) el.value = s;
+  };
+  CAMPOS_CABECERA.forEach(k=>{
+    ponValor(document.querySelector(`[data-i="c"][data-k="${k}"]`), A[k]);
+  });
+  partidasSeguras(A).forEach((p,i)=>{
+    CAMPOS_MARCA.partida.forEach(k=>{
+      const el = document.querySelector(`[data-i="${i}"][data-k="${k}"]`);
+      if(!el) return;
+      ponValor(el, k === "motivo" ? motivoVigente(p) : p[k]);
+    });
+  });
+  const com = document.getElementById("comTexto");
+  if(com && comAbierto >= 0 && comAbierto < partidasSeguras(A).length){
+    const p = partidasSeguras(A)[comAbierto];
+    if(!esActivo(com)) ponValor(com, p ? p.comentario : "");
+  }
 }
 
 function suscribirFolio(id){
@@ -2130,73 +2428,28 @@ function suscribirFolio(id){
       else if(!folioRemoto) folioDesconocido = true;
       return;
     }
+    if(_folioId !== id) return;                 /* escucha vieja: ya se canceló */
     const d = snap.data();
     folioDesconocido = false;
-    /* Eco de MI propio trabajo: el snapshot SIN cambios respecto a lo que ya está en
-       pantalla (misma huella) no es una edición ajena, venga del primer disparo de un
-       folio ABIERTO/DESCARGADO (firma `_fb`) o de un reenvío del SDK. Se compara por
-       huella y no por `!folioRemoto` porque tras el primer eco `folioRemoto` ya queda
-       fijado: sin esto, el PRIMER cambio ajeno real se confundiría con el eco. */
-    const ecoPropio = huella(normalizar(JSON.parse(JSON.stringify(d)))) === huella(A);
-    /* ECO IDÉNTICO DE LO QUE YA ESTÁ EN PANTALLA: NO se repinta.
-       Este es el caso del autoguardado: el usuario escribe, `guardar()` sube el
-       cambio y el servidor devuelve el MISMO documento (enPantalla === A.hist, es
-       decir, lo que hay en pantalla ya es lo confirmado). Antes se reconstruía
-       `#app.innerHTML` igual, y eso cerraba la caja de comentario abierta y
-       expulsaba el foco a media captura. El eco no aporta nada: la pantalla ya
-       muestra ese contenido. Solo se recuerda como último estado del servidor. */
-    const enPantalla = huella(A);
-    if(ecoPropio && enPantalla === A.hist){
+    const remoto = normalizar(JSON.parse(JSON.stringify(d)));
+    const selloRem = marcaSello(remoto);
+    const dispRem = dispositivoDe(remoto);
+    const basePrevia = A._base || null;
+    /* ¿Es el MISMO documento que ya confirmamos como base? Es el eco del
+       autoguardado propio (o un reenvío del SDK): no se repinta ni se avisa. Si la
+       pantalla ya no tiene pendientes, se corta el autoguardado programado (lo
+       recibido YA está en el servidor). */
+    if(basePrevia && huella(remoto) === huella(basePrevia) && selloRem === marcaSello(basePrevia) && dispRem === dispositivoDe(basePrevia)){
       folioRemoto = d;
-      /* Se corta cualquier autoguardado programado: lo recibido YA está en el
-         servidor (es el eco de la propia escritura). */
-      if(autoguardadoTimer){ clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
+      if(!hayPendienteLocal(A) && autoguardadoTimer){ clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
       return;
     }
-    /* Un comentario (o cualquier campo) abierto/enfocado: no se repinta NADA. El
-       panel del comentario vive en `comAbierto` y el usuario puede tardar minutos
-       en escribir; un repintado por un cambio remoto lo cerraría y perdería el
-       foco. Se adopta el estado remoto y se repintará en el siguiente paso. */
-    if(campoEnfocado()){
-      folioRemoto = d;
+    /* Reenvío idéntico del último remoto ya aplicado: nada nuevo que mostrar. */
+    if(folioRemoto && selloRem === marcaSello(folioRemoto) && dispRem === dispositivoDe(folioRemoto)
+       && huella(remoto) === huella(normalizar(folioRemoto)) && basePrevia && huella(remoto) === huella(basePrevia)){
       return;
     }
-    if(puedoPisar()){
-      /* Nada local pendiente: se adopta el documento remoto tal cual y se repinta.
-         El PASO ya NO se fuerza al máximo: el paso es del usuario (pudo retroceder
-         a propósito) y forzarlo aquí deshacía ese retroceso en la pantalla. */
-      A = normalizar(JSON.parse(JSON.stringify(d)));
-      A._remoto = JSON.parse(JSON.stringify(d));
-      A.hist = huella(A);
-      folioRemoto = d;
-      /* Al adoptar, la pantalla queda EXACTAMENTE como el servidor: no hay nada
-         "pendiente de ver", así que NO se deja el aviso rojo permanente (`editadoPor`).
-         Solo se informa con un mensaje —y únicamente si el cambio aporta algo y lo
-         firmó OTRO— de quién actualizó el folio. */
-      editadoPor = "";
-      if(enPantalla !== A.hist && esDeOtro(d)){
-        msg = `El folio ${A.folio||""} lo actualizó ${d.actualizadoPor||"otra sesión"}: ya ves los últimos cambios.`;
-      }
-      /* El panel del comentario se pinta con el texto del documento adoptado
-         (mismo índice): sigue abierto, no se cierra. */
-      render();
-      /* El eco de esta pestaña NO debe disparar un autoguardado: ya está en el
-         servidor (es lo que se acaba de recibir). Sin esto, la descarga inicial de un
-         folio abierto programaba una escritura inútil y volvía a anunciar en rojo lo
-         que el propio usuario acababa de guardar. */
-      if(autoguardadoTimer){ clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
-      actualizarIndicador();
-      return;
-    }
-    /* Hay captura en curso: no se toca la pantalla. Solo se avisa de una edición ajena
-       REAL (no del eco propio), y únicamente si el cambio es NUEVO (evita repetir el
-       mismo aviso en cada reenvío del SDK). */
-    if(!esDeOtro(d) || ecoPropio){ folioRemoto = d; return; }
-    const mismo = folioRemoto
-      && folioRemoto.actualizadoPor === d.actualizadoPor
-      && marcaSello(folioRemoto) === marcaSello(d);
-    folioRemoto = d;
-    if(!mismo) indicarRemoto(d);
+    aplicarRemoto(d);
   }, err=>{
     /* Un fallo de la escucha (red, permisos) no debe romper la captura: la app
        sigue funcionando con el guardado por transacción. */
@@ -2207,7 +2460,11 @@ function suscribirFolio(id){
 /* Cancela la escucha al cerrar el folio, cerrar sesión o abrir otro. */
 function desuscribirFolio(){
   if(_cancelarFolio){ try{ _cancelarFolio(); }catch(err){} }
-  _cancelarFolio = null; _folioId = null; folioRemoto = null; editadoPor = ""; folioDesconocido = false;
+  _cancelarFolio = null; _folioId = null; folioRemoto = null; folioDesconocido = false;
+  limpiarAvisoRemoto();
+  /* La escucha del Historial se corta junto con la del folio: quien llega aquí
+     (salir del Historial, cerrar sesión, abrir un folio) ya no lo necesita. */
+  cortarHistorial();
   /* El bloqueo por "folio eliminado" es de ESTE folio: al cerrarlo se olvida (el
      respaldo local ya quedó guardado y no se descarta nunca solo). */
   if(encontrado){ encontrado = false; rechazoGuardado = ""; if(autoguardadoMsg === AVISO_FOLIO_BORRADO) autoguardadoMsg = ""; }
@@ -2228,6 +2485,49 @@ function marcarFolioBorrado(){
   /* Se repinta sin tocar el foco: el aviso también va en la barra del paso, así
      aparece aunque la pantalla no tenga el indicador de guardado a la vista. */
   if(vista === "nueva" && !autoguardando) render();
+}
+
+/* ===== Historial en vivo =====
+   Antes el Historial se pintaba con getDocs (una sola lectura): si otro dispositivo
+   creaba, cambiaba o borraba un folio, la tabla no se enteraba hasta recargar.
+   Ahora, mientras el Historial esté en pantalla, se escucha la COLECCIÓN con
+   onSnapshot. Cuando llega un cambio real se reemplaza `window._list` y se repinta
+   SOLO el cuerpo de la tabla (`window._histPintar`) con el TEXTO QUE HAYA EN EL
+   BUSCADOR: el input no se reconstruye, así que conserva texto, foco y cursor.
+   Los folios vencidos siguen yéndose al instante (misma purga de siempre). */
+let _cancelarHist = null;
+function cortarHistorial(){
+  if(_cancelarHist){ try{ _cancelarHist(); }catch(err){} }
+  _cancelarHist = null;
+}
+function vigilarHistorial(){
+  if(!cloud || !usuario) return;
+  cortarHistorial();
+  _cancelarHist = onSnapshot(collection(db, COL), snap=>{
+    if(vista !== "hist") return;
+    const pintar = window._histPintar;
+    if(typeof pintar !== "function") return;
+    let lista = snap.docs.map(d=>d.data());
+    /* Si llegó un folio vencido (o se lee uno al vuelo), se va al instante igual
+       que en renderHist: se elimina del servidor y de la lista. La purga no se
+       espera para pintar; si falla, el folio reaparece en el siguiente evento. */
+    const ahora = Date.now();
+    const { vencidos } = separarVencidos(lista, ahora);
+    if(vencidos.length){
+      const idsV = new Set(vencidos.map(a=>a.id));
+      lista = lista.filter(a=>!idsV.has(a.id));
+      borrarVencidos(vencidos, ahora).catch(()=>{});
+    }
+    lista = lista.sort((a,b)=>(b.fecha+b.creado).toString().localeCompare((a.fecha+a.creado).toString()));
+    window._list = lista;
+    window._histLista = lista;
+    /* El texto que está escrito en el buscador: se respeta tal cual. */
+    const inp = document.getElementById("buscarHist");
+    pintar(inp && typeof inp.value === "string" ? inp.value : "");
+  }, ()=>{
+    /* Un fallo de la escucha no rompe el Historial ya pintado: el botón de
+       recargar / volver a entrar sigue funcionando igual. */
+  });
 }
 
 /* Bloque de totales para ajustar inventario.
@@ -2373,6 +2673,9 @@ async function renderHist(){
   window._histLista = list;
   window._histPintar = pintarCuerpo;
   window._list = list; msg="";
+  /* HISTORIAL EN VIVO: cualquier alta/cambio/borrado hecho desde otro dispositivo
+     se ve solo, sin recargar y sin perder el texto del buscador. */
+  vigilarHistorial();
 }
 
 /* ===== Eventos ===== */
@@ -2474,6 +2777,12 @@ document.addEventListener("input",e=>{
    usuario abrió el historial, la comprobación es exacta. */
 document.addEventListener("focusout", async e=>{
   const t = e.target;
+  /* Al SALIR de un campo enfocado, se pinta lo que esté en el modelo `A` (en
+     particular un valor que haya llegado de otro dispositivo mientras el cursor
+     estaba en el campo: ver refrescarEnfocado). El campo que acaba de perder el
+     foco NO es el activo: se actualiza; el que reciba el foco (p. ej. con Tab) no
+     se toca hasta que se salga de él. Es síncrono para que se vea al instante. */
+  if(t && t.dataset && (t.dataset.k !== undefined || t.id === "comTexto") && vista === "nueva") refrescarEnfocado();
   if(!t || t.dataset.i !== "c" || t.dataset.k !== "folio") return;
   if(!Array.isArray(window._list) || !window._list.length) return;
   const f = String(A.folio).trim().toLowerCase();
@@ -2487,6 +2796,11 @@ document.addEventListener("focusout", async e=>{
 
 document.addEventListener("change", async e=>{
   const t = e.target;
+  /* Al cambiar el valor de un campo (y soltarlo: <select>, fecha del calendario,
+     input type=number en algunos navegadores) se refresca la vista con el modelo,
+     incluidos los valores que hayan llegado de otro dispositivo mientras el campo
+     estaba enfocado. El campo activo no se toca; el que se acaba de soltar sí. */
+  if(vista === "nueva" && t && t.dataset && (t.dataset.k !== undefined || t.id === "comTexto") && t.dataset.go === undefined) refrescarEnfocado();
   /* Al SALIR del Paso 1 (``Guardar y continuar``) se decide qué campos del folio
      modificó DE VERDAD este usuario. Los que sigan con el valor por defecto que la
      app calculó (la fecha de hoy, el folio/proveedor que trajo el XML o el PDF)
@@ -2656,7 +2970,7 @@ document.addEventListener("click",async e=>{
       msg = "Archivo descartado. No se guardó nada.";
       return render();
     }
-    if(b.id==="nNueva"){vista="nueva";facturaRecortada=0;return render();}
+    if(b.id==="nNueva"){cortarHistorial();vista="nueva";facturaRecortada=0;return render();}
     /* Empezar una auditoría desde el historial: evita el viaje por la pestaña
        "Auditoría del día" cuando el encargado ya está trabajando en el historial.
        Si hay un folio a medias en pantalla, se pasa por el mismo diálogo del botón

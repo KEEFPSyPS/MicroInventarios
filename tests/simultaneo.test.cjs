@@ -97,8 +97,11 @@ async function guardar(db, local, sello) {
       docFinal.partidas = asignarPids(docFinal.partidas).map((p) => {
         const copia = Object.assign({}, p);
         delete copia._t;
+        delete copia._m;
         return copia;
       });
+      delete docFinal._m;
+      delete docFinal._fb;
       tx.set(ref, docFinal);
     })
   );
@@ -455,9 +458,12 @@ var __nodos = {};
 var __nodo = (id) => { if (__nodos[id]) return __nodos[id]; const n = Object.create(globalThis.__proto);
   n.id = id; __nodos[id] = n; return n; };
 var document = {
+  activeElement: null,
   getElementById: (id) => globalThis.__nodo(id),
-  querySelector: (sel) => { const m = String(sel).match(/data-([a-z]+)="([^"]*)"/);
-    return globalThis.__nodo(m ? "q:" + m[1] + "=" + m[2] : "q:" + sel); },
+  querySelector: (sel) => { const s = String(sel); const mk = s.match(/data-k="([^"]*)"/);
+    if (mk) { const mi = s.match(/data-i="([^"]*)"/); return globalThis.__nodo("q:" + (mi ? "i=" + mi[1] + "," : "") + "k=" + mk[1]); }
+    const m = s.match(/data-([a-z]+)="([^"]*)"/);
+    return globalThis.__nodo(m ? "q:" + m[1] + "=" + m[2] : "q:" + s); },
   querySelectorAll: (sel) => { const m = String(sel).match(/data-i="(\\d+)"/);
     return m ? [{ dataset: { i: m[1] } }] : []; },
   addEventListener: (ev, fn) => { (globalThis.__handlers[ev] = globalThis.__handlers[ev] || []).push(fn); },
@@ -510,13 +516,15 @@ function dispositivo(usuario, desfase) {
   const p = {
     ctx,
     /* Abre el folio en el Paso 4 (como elegirAbierto) y se suscribe en vivo. */
-    abrir(id) {
+    abrir(id, datos) {
       ctx("usuario = { uid: globalThis.__uid, email: globalThis.__email, emailVerified: true };");
       ctx("vista = 'nueva'; msg = '';");
-      const d = { id, fecha: "2026-06-10", proveedor: "ACME", folio: "A-1001", email: usuario.email,
+      const d = datos || { id, fecha: "2026-06-10", proveedor: "ACME", folio: "A-1001", email: usuario.email,
         verificador: usuario.email, paso: 4, creado: 1700000000000,
         partidas: [{ codigo: "A-1", desc: "Filtro", fact: "10", recib: "8", realPV: "", realBR: "", real: "" }] };
-      ctx("A = normalizar(" + JSON.stringify(d) + "); A.paso = 4; A.hist = huella(A); suscribirFolio(A.id);");
+      /* Como `elegirAbierto()`: la BASE confirmada es la copia del servidor. */
+      ctx("A = normalizar(" + JSON.stringify(d) + "); A._base = JSON.parse(JSON.stringify(A)); A._remoto = JSON.parse(JSON.stringify(A));" +
+          " A.hist = huella(A); suscribirFolio(A.id);");
       return p;
     },
     /* Tecla en un input del paso: dispara el MISMO listener de app.js. */
@@ -541,7 +549,45 @@ function dispositivo(usuario, desfase) {
       return p;
     },
     partida() { return JSON.parse(ctx("JSON.stringify(A.partidas[0])")); },
-    auto() { return ctx("autoguardadoMsg + ' | ' + rechazoGuardado"); }
+    auto() { return ctx("autoguardadoMsg + ' | ' + rechazoGuardado"); },
+    /* --- Apoyo para las pruebas de 4 dispositivos / campo enfocado --- */
+    id() { return ctx("A && A.id"); },
+    paso() { return ctx("A && A.paso"); },
+    campo(campo) { return ctx("A.partidas[0]." + campo); },
+    /* Enfoca un campo como si el cursor estuviera en él: el repintado de ESE
+       campo se pospone hasta salir, como pasa en el navegador real. */
+    enfocar(campo) {
+      sb.document.activeElement = { dataset: { i: "0", k: campo }, id: "" };
+      return p;
+    },
+    soltar() { sb.document.activeElement = null; return p; },
+    valorEnPantalla(campo) {
+      /* Cada campo es su propio nodo en el stub: [data-i="0"][data-k="x"] → q:i=0,k=x. */
+      const cab = ["folio", "proveedor", "fecha", "email", "verificador"];
+      if (cab.includes(campo)) return sb.__nodo("q:i=c,k=" + campo).value;
+      return sb.__nodo("q:i=0,k=" + campo).value;
+    },
+    /* Dispara el focusout del campo (el listener REAL de app.js refresca). */
+    salirDelCampo(campo) {
+      sb.document.activeElement = null;
+      (sb.__handlers.focusout || []).forEach((fn) => fn({ target: { dataset: { i: "0", k: campo }, id: "" } }));
+      return p;
+    },
+    avisoVisible() { return sb.__nodo("aviso-remoto").textContent || ""; },
+    /* Arranca la app como al iniciar sesión, con un folio NUEVO en blanco (aún SIN
+       guardar). Devuelve el id local. */
+    iniciarNuevo() {
+      ctx("usuario = { uid: globalThis.__uid, email: globalThis.__email, emailVerified: true };");
+      ctx("vista = 'nueva'; msg = ''; A = blank(); A.folio = 'F-' + Math.floor(Math.random()*1e6);" +
+          " A.proveedor = 'ACME'; A.paso = 1;" +
+          " A.partidas[0].codigo = 'C1'; A.partidas[0].desc = 'Pieza'; A.partidas[0].fact = '10';" +
+          " A.partidas = asignarPids(A.partidas); render();");
+      return p;
+    },
+    /* ¿Está escuchando en vivo este dispositivo? (la escucha se registra en el stub) */
+    escuchando() { return typeof sb.__SNAP === "function"; },
+    /* Guarda el folio en pantalla de inmediato (sin correr el debounce). */
+    async guardarYa() { await ctx("guardar()"); return p; }
   };
   return p;
 }
@@ -692,4 +738,291 @@ test("el guardado NUNCA copia actualizadoEn ni rev del documento leído", async 
   assert.equal(final.rev, 43, "rev avanza sobre el máximo leído (42) → 43");
   const ms = final.actualizadoEn && final.actualizadoEn.toMillis ? final.actualizadoEn.toMillis() : null;
   assert.ok(ms && ms > 111, "actualizadoEn es un sello NUEVO del servidor, no el 111 del documento leído");
+});
+
+/* ============ 8) CUATRO DISPOSITIVOS con la MISMA CUENTA ============
+   La operación real: todas las personas entran con refaccionariahepa@gmail.com,
+   cada una desde su dispositivo. Se simulan CUATRO sesiones de esa cuenta (uid
+   distinto, mismo correo) creando el mismo folio: uno lo CREA y los demás lo abren
+   y editan en los pasos 1 a 4, en todos los sentidos. Lo que NO puede pasar es
+   que se pierda un dato ni que se pise un valor confirmado. */
+const CUATRO = ["u-d1", "u-d2", "u-d3", "u-d4"];
+const DISPS = ["dsp_disp1_a1", "dsp_disp2_b2", "dsp_disp3_c3", "dsp_disp4_d4"];
+
+function docNuevo(id, uid, dispositivoId, partidas) {
+  return {
+    id, uid, email: CUENTA, fecha: "2026-06-10", proveedor: "Proveedor SA", folio: id,
+    verificador: CUENTA, paso: 1, creado: hace(1), actualizado: hace(1), actualizadoEn: hace(1),
+    actualizadoPor: CUENTA, rev: 1, dispositivoId,
+    partidas: partidas || [{ pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "", realPV: "", realBR: "", real: "" }]
+  };
+}
+
+test("CUATRO dispositivos (misma cuenta): uno crea, los demás abren y editan en pasos 1 a 4 sin perder datos", async () => {
+  const id = "sim-cuatro";
+  const dbs = CUATRO.map((u) => cliente(u, CUENTA));
+
+  /* (paso 1) D1 CREA el folio con su dispositivoId. */
+  const creado = docNuevo(id, CUATRO[0], DISPS[0]);
+  await guardar(dbs[0], creado, { por: CUENTA, en: dentro(1), dispositivo: DISPS[0] });
+  let final = await leer(dbs[1], id);
+  assert.equal(final.id, id, "D2 ya ve el folio que creó D1");
+  assert.equal(final.dispositivoId, DISPS[0], "el documento guarda el ID del dispositivo que guardó (campo normal)");
+  assert.equal(final.paso, 1);
+
+  /* (paso 2) D2 y D3 editan CABECERA y PARTIDAS a la vez, cada uno con su
+     dispositivo. D2 cambia el proveedor; D3 agrega la partida p2. */
+  const d2 = docNuevo(id, CUATRO[0], DISPS[0]);
+  d2.proveedor = "Proveedor NUEVO SA";
+  d2.actualizado = dentro(1); d2.actualizadoEn = dentro(1);
+  d2.dispositivoId = DISPS[1];
+  await guardar(dbs[1], d2, { por: CUENTA, en: dentro(2), dispositivo: DISPS[1] });
+  const d3 = docNuevo(id, CUATRO[0], DISPS[0], [
+    { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "", realPV: "", realBR: "", real: "" },
+    { pid: "p2", codigo: "B2", desc: "Dos", fact: "5", recib: "", realPV: "", realBR: "", real: "" }
+  ]);
+  /* D3 trabaja con la pantalla que ya recibió el cambio de D2 (así es en vivo). */
+  d3.proveedor = "Proveedor NUEVO SA";
+  d3.actualizado = dentro(2); d3.actualizadoEn = dentro(2);
+  d3.paso = 2;
+  d3.dispositivoId = DISPS[2];
+  await guardar(dbs[2], d3, { por: CUENTA, en: dentro(3), dispositivo: DISPS[2] });
+  final = await leer(dbs[3], id);
+  assert.equal(final.proveedor, "Proveedor NUEVO SA", "el proveedor de D2 sobrevive al guardado de D3");
+  assert.deepEqual(final.partidas.map((p) => p.pid).sort(), ["p1", "p2"], "la partida p2 de D3 se conserva");
+  assert.equal(final.dispositivoId, DISPS[2], "el último guardado sella SU dispositivo, no el heredado");
+
+  /* (paso 3) D1 captura recib en p1 y D4 captura recib en p2: campos distintos. */
+  const d1b = docNuevo(id, CUATRO[0], DISPS[0], [
+    { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "10", realPV: "", realBR: "", real: "" },
+    { pid: "p2", codigo: "B2", desc: "Dos", fact: "5", recib: "", realPV: "", realBR: "", real: "" }
+  ]);
+  d1b.proveedor = "Proveedor NUEVO SA";
+  d1b.paso = 3;
+  d1b.dispositivoId = DISPS[0];
+  await guardar(dbs[0], d1b, { por: CUENTA, en: dentro(4), dispositivo: DISPS[0] });
+  const d4 = docNuevo(id, CUATRO[0], DISPS[0], [
+    { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "", realPV: "", realBR: "", real: "" },
+    { pid: "p2", codigo: "B2", desc: "Dos", fact: "5", recib: "4", realPV: "", realBR: "", real: "" }
+  ]);
+  d4.proveedor = "Proveedor NUEVO SA";
+  d4.paso = 3;
+  d4.dispositivoId = DISPS[3];
+  await guardar(dbs[3], d4, { por: CUENTA, en: dentro(5), dispositivo: DISPS[3] });
+  final = await leer(dbs[0], id);
+  assert.equal(partida(final, "p1").recib, "10", "lo recibido de D1 en p1 se conserva");
+  assert.equal(partida(final, "p2").recib, "4", "lo recibido de D4 en p2 se conserva");
+
+  /* (paso 4) D2 captura PV de p1 y D4 la BR de p1; D3 captura PV de p2. */
+  const d2b = docNuevo(id, CUATRO[0], DISPS[0], [
+    { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "10", realPV: "6", realBR: "", real: "" },
+    { pid: "p2", codigo: "B2", desc: "Dos", fact: "5", recib: "4", realPV: "", realBR: "", real: "" }
+  ]);
+  d2b.proveedor = "Proveedor NUEVO SA";
+  d2b.paso = 4;
+  d2b.dispositivoId = DISPS[1];
+  await guardar(dbs[1], d2b, { por: CUENTA, en: dentro(6), dispositivo: DISPS[1] });
+  const d4b = docNuevo(id, CUATRO[0], DISPS[0], [
+    { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "10", realPV: "", realBR: "4", real: "" },
+    { pid: "p2", codigo: "B2", desc: "Dos", fact: "5", recib: "4", realPV: "", realBR: "", real: "" }
+  ]);
+  d4b.proveedor = "Proveedor NUEVO SA";
+  d4b.paso = 4;
+  d4b.dispositivoId = DISPS[3];
+  await guardar(dbs[3], d4b, { por: CUENTA, en: dentro(7), dispositivo: DISPS[3] });
+  const d3b = docNuevo(id, CUATRO[0], DISPS[0], [
+    { pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "10", realPV: "", realBR: "", real: "" },
+    { pid: "p2", codigo: "B2", desc: "Dos", fact: "5", recib: "4", realPV: "4", realBR: "", real: "" }
+  ]);
+  d3b.proveedor = "Proveedor NUEVO SA";
+  d3b.paso = 4;
+  d3b.dispositivoId = DISPS[2];
+  await guardar(dbs[2], d3b, { por: CUENTA, en: dentro(8), dispositivo: DISPS[2] });
+  final = await leer(dbs[3], id);
+  assert.equal(partida(final, "p1").realPV, "6", "la PV de D2 en p1 se conserva");
+  assert.equal(partida(final, "p1").realBR, "4", "la BR de D4 en p1 se conserva");
+  assert.equal(partida(final, "p1").real, "10", "real = PV + BR (6 + 4)");
+  assert.equal(partida(final, "p2").realPV, "4", "la PV de D3 en p2 se conserva");
+  assert.equal(partida(final, "p2").recib, "4", "lo recibido de D4 en p2 sigue");
+  assert.equal(final.paso, 4, "el paso 4 quedó guardado");
+  assert.equal(final.dispositivoId, DISPS[2], "dispositivoId es el del último que guardó (D3)");
+  assert.notEqual(final.dispositivoId, DISPS[0], "no es el del creador ni el heredado");
+  assert.equal(final.actualizadoPor, CUENTA, "todos son la misma cuenta");
+});
+
+/* ============ 9) EL MISMO CAMPO a la vez ============
+   Dos dispositivos editan el MISMO campo (recib de p1): cada uno lo marca (_m), así
+   que el que GUARDA DESPUÉS gana con SU valor (decisión deliberada). Queda el
+   último guardado, rev avanza y el dispositivoId es del que guardó al final. */
+test("dos dispositivos editan el MISMO campo al mismo tiempo: queda el último que guardó", async () => {
+  const id = "sim-mismo-campo";
+  await sembrar(base(id, "u-d1", CUENTA, {
+    dispositivoId: DISPS[0],
+    partidas: [{ pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "5", realPV: "", realBR: "", real: "" }]
+  }));
+  const d1 = cliente("u-d1", CUENTA);
+  const d2 = cliente("u-d2", CUENTA);
+  const marca = (pid, campo) => ({ cabecera: [], partidas: { [pid]: [campo] } });
+
+  /* D1 escribe recib=8 (marcado) y guarda. */
+  const a = base(id, "u-d1", CUENTA, {
+    dispositivoId: DISPS[0], _m: marca("p1", "recib"),
+    partidas: [{ pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "8", realPV: "", realBR: "", real: "" }],
+    actualizado: dentro(1), actualizadoEn: dentro(1)
+  });
+  await guardar(d1, a, { por: CUENTA, en: dentro(1), dispositivo: DISPS[0] });
+  /* D2, desde su pantalla vieja (recib=5), escribe recib=3 (marcado) y guarda. */
+  const b = base(id, "u-d1", CUENTA, {
+    dispositivoId: DISPS[0], _m: marca("p1", "recib"),
+    partidas: [{ pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "3", realPV: "", realBR: "", real: "" }],
+    actualizado: dentro(2), actualizadoEn: dentro(2)
+  });
+  await guardar(d2, b, { por: CUENTA, en: dentro(2), dispositivo: DISPS[1] });
+  /* Ahora D1 vuelve a escribir recib=9 (lo último). */
+  const c = base(id, "u-d1", CUENTA, {
+    dispositivoId: DISPS[0], _m: marca("p1", "recib"),
+    partidas: [{ pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "9", realPV: "", realBR: "", real: "" }],
+    actualizado: dentro(3), actualizadoEn: dentro(3)
+  });
+  await guardar(d1, c, { por: CUENTA, en: dentro(3), dispositivo: DISPS[0] });
+
+  const final = await leer(d2, id);
+  assert.equal(partida(final, "p1").recib, "9", "queda el valor del último que guardó (D1: 9)");
+  assert.equal(final.dispositivoId, DISPS[0], "el dispositivo del último que guardó");
+  assert.equal(final.rev, 4, "rev avanza en cada guardado (1 inicial + 3)");
+});
+
+/* ============ 10) FOLIO VIEJO sin dispositivoId ============
+   Los documentos anteriores al campo normal dispositivoId deben seguir funcionando:
+   se leen, se fusionan y al guardar quedan con el ID del que guardó. */
+test("un folio SIN dispositivoId (anterior) se actualiza y queda con el ID del que guarda", async () => {
+  const id = "sim-viejo-sin-disp";
+  const viejo = base(id, "u-d1", CUENTA);
+  delete viejo.dispositivoId;
+  await sembrar(viejo);
+  const db = cliente("u-d2", CUENTA);
+  const local = base(id, "u-d1", CUENTA, {
+    partidas: [{ pid: "p1", codigo: "A1", desc: "Uno", fact: "10", recib: "7", realPV: "", realBR: "", real: "" }],
+    actualizado: dentro(1), actualizadoEn: dentro(1)
+  });
+  await guardar(db, local, { por: CUENTA, en: dentro(1), dispositivo: DISPS[1] });
+  const final = await leer(db, id);
+  assert.equal(final.dispositivoId, DISPS[1], "al guardar se escribe el dispositivo del que guarda");
+  assert.equal(partida(final, "p1").recib, "7", "el dato del guardado se conserva");
+});
+
+/* ============ 11) PANTALLA · CUATRO DISPOSITIVOS con la MISMA CUENTA ============
+   Cuatro dispositivos con la MISMA cuenta (refaccionariahepa@gmail.com, cada uno
+   con su propio `uid` de sesión y su propio identificador INTERNO de dispositivo).
+   Uno CREA el folio y los demás lo abren. Cambios en TODOS los sentidos en pasos 1
+   a 4, inclusive con un CAMPO ENFOCADO: lo que agrega otro dispositivo se ve al
+   instante (o al salir del campo si es el campo con el cursor) sin perder datos.
+   Se usa el app.js REAL en el `vm` compartido con la nube `estado`. */
+function sandboxNuevo(usuario) { return dispositivo(usuario, 0); }
+
+test("PANTALLA · 4 dispositivos (misma cuenta): un folio NUEVO se escucha desde el primer guardado y todos ven los cambios", async () => {
+  reloj = 1700000000000;
+  estado.doc = null;
+  const d1 = sandboxNuevo({ uid: "u-d1", email: CUENTA }).iniciarNuevo();
+  const d2 = sandboxNuevo({ uid: "u-d2", email: CUENTA });
+  const d3 = sandboxNuevo({ uid: "u-d3", email: CUENTA });
+  const d4 = sandboxNuevo({ uid: "u-d4", email: CUENTA });
+
+  /* ANTES de guardar: el folio nuevo (creado en "Auditoría del día") YA se escucha
+     en vivo. Antes solo se escuchaba al abrir desde el Historial. */
+  assert.equal(d1.escuchando(), true, "todo folio en pantalla escucha desde que existe (aunque aún no esté guardado)");
+
+  /* D1 guarda el folio por primera vez (lo CREA en Firestore). */
+  await d1.guardarYa();
+  assert.ok(estado.doc, "D1 creó el folio en la nube");
+  const folioId = estado.doc.id;
+  assert.ok(/^dsp_/.test(estado.doc.dispositivoId), "el documento lleva el ID interno del dispositivo: " + estado.doc.dispositivoId);
+  assert.equal(estado.doc.actualizadoPor, CUENTA, "el correo del token (todos usan la misma cuenta)");
+
+  /* Los otros tres ABREN el folio (como desde el Historial): reciben la copia del
+     servidor y escuchan en vivo. */
+  const delServidor = JSON.parse(JSON.stringify(estado.doc));
+  d2.abrir(folioId, delServidor); d3.abrir(folioId, delServidor); d4.abrir(folioId, delServidor);
+  const idD2 = d2.ctx("idDispositivo()"), idD3 = d3.ctx("idDispositivo()"), idD4 = d4.ctx("idDispositivo()");
+  assert.notEqual(idD2, idD3, "cada dispositivo tiene su identificador interno");
+  assert.notEqual(idD2, idD4); assert.notEqual(idD3, idD4);
+  d2.snapshot(); d3.snapshot(); d4.snapshot();
+  assert.equal(d1.campo("codigo"), "C1", "D1 tiene su partida capturada");
+
+  /* (paso 2) D2 escribe el código en el Paso 2 y guarda. */
+  d2.teclear("codigo", "C-OBJ");
+  await d2.guardarYa();
+  assert.equal(estado.doc.partidas[0].codigo, "C-OBJ", "D2 guardó cambio de partida");
+  /* D1, D3 y D4 lo ven AL INSTANTE por su escucha (sin recargar). */
+  d1.snapshot(); d3.snapshot(); d4.snapshot();
+  assert.equal(d1.campo("codigo"), "C-OBJ", "D1 ve al instante lo que agregó D2");
+  assert.equal(d3.campo("codigo"), "C-OBJ", "D3 también");
+  assert.equal(d4.campo("codigo"), "C-OBJ", "D4 también");
+
+  /* (paso 3) D3 captura recib y D4 captura realPV/realBR a la vez (campos distintos). */
+  d3.teclear("recib", "9");
+  await d3.guardarYa();
+  d4.teclear("realPV", "5"); await d4.guardarYa();
+  d4.teclear("realBR", "3"); await d4.guardarYa();
+  d1.snapshot(); d2.snapshot();
+  assert.equal(d1.campo("recib"), "9", "D1 ve lo recibido de D3");
+  assert.equal(d1.campo("realPV"), "5", "D1 ve la PV de D4");
+  assert.equal(d1.campo("realBR"), "3", "D1 ve la BR de D4");
+  assert.equal(d2.campo("recib"), "9", "D2 también ve lo de D3");
+  assert.equal(d2.campo("realPV"), "5", "D2 también ve la PV de D4");
+});
+
+test("PANTALLA · con un CAMPO ENFOCADO se ve el cambio del otro en los demás campos y NO se pierde lo tecleado", async () => {
+  reloj = 1700000000000;
+  estado.doc = null;
+  /* D1 crea el folio (Paso 1 con datos). */
+  const d1 = dispositivo({ uid: "u-d1", email: CUENTA }, 0).iniciarNuevo();
+  await d1.guardarYa();
+  const folioId = estado.doc.id;
+
+  /* D2 abre el MISMO folio y deja el cursor EN `realPV` (enfocado) sin escribir
+     todavía. D1, en su dispositivo, captura `realPV` = 6 y guarda. */
+  const d2 = dispositivo({ uid: "u-d2", email: CUENTA }, 0).abrir(folioId, JSON.parse(JSON.stringify(estado.doc)));
+  d2.snapshot();  /* ya abierto con la copia del servidor */
+  d2.enfocar("realPV");
+  /* D1 teclea realPV y guarda. */
+  d1.teclear("realPV", "6"); await d1.guardarYa();
+  const docD1 = JSON.parse(JSON.stringify(estado.doc));
+  assert.equal(docD1.partidas[0].realPV, "6");
+  /* D2 recibe el cambio por su escucha. */
+  d2.snapshot();
+  /* En el MODELO ya está el 6 (no se pierde) y el campo enfocado NO se pisó
+     mientras el cursor estaba en él (no se pierde el foco/cursor). */
+  assert.equal(d2.campo("realPV"), "6", "el modelo de D2 ya tiene el valor de D1");
+  /* Al salir del campo (focusout), la pantalla muestra el 6. */
+  d2.salirDelCampo("realPV");
+  assert.equal(d2.valorEnPantalla("realPV"), "6", "al salir del campo, la pantalla muestra el valor que llegó de otro dispositivo");
+});
+
+test("PANTALLA · escribir aquí y a la vez en otro dispositivo: no se pierde lo tecleado y el aviso dice 'de otro dispositivo'", async () => {
+  reloj = 1700000000000;
+  estado.doc = null;
+  const d1 = dispositivo({ uid: "u-d1", email: CUENTA }, 0).iniciarNuevo();
+  await d1.guardarYa();
+  const folioId = estado.doc.id;
+  const d2 = dispositivo({ uid: "u-d2", email: CUENTA }, 0).abrir(folioId, JSON.parse(JSON.stringify(estado.doc)));
+  d2.snapshot();  /* ya abierto con la copia del servidor */
+
+  /* D1 escribe el código y guarda. D2 está tecleando `realPV` (enfocado y con
+     cambio propio pendiente, aún sin guardar). */
+  d1.teclear("codigo", "C-DE-D1"); await d1.guardarYa();
+  d2.enfocar("realPV");
+  d2.teclear("realPV", "4");     /* cambio propio de D2, sin guardar todavía */
+  d2.snapshot();                 /* llega el cambio de D1 */
+  /* El valor que D2 está tecleando NO se pierde en el modelo... */
+  assert.equal(d2.campo("realPV"), "4", "lo teclado en D2 sigue en el modelo");
+  /* ...y lo que cambió D1 SÍ se ve (en el modelo; el campo enfocado se verá al salir). */
+  assert.equal(d2.campo("codigo"), "C-DE-D1", "D2 ve al instante el código que capturó D1");
+  /* El aviso dice "Actualizado desde otro dispositivo" (no un correo). */
+  assert.equal(d2.avisoVisible(), "✎ Actualizado desde otro dispositivo", "aviso visible: " + d2.avisoVisible());
+  /* Al guardar D2, se conservan LAS DOS cosas: su realPV y el código de D1. */
+  await d2.guardarYa();
+  assert.equal(estado.doc.partidas[0].realPV, "4", "se guardó lo que tecleó D2");
+  assert.equal(estado.doc.partidas[0].codigo, "C-DE-D1", "y NO se perdió lo que agregó D1");
+  assert.equal(estado.doc.dispositivoId, d2.ctx("idDispositivo()"), "el documento queda con el ID del que guardó al final (D2)");
 });

@@ -83,8 +83,21 @@ export const CAMPOS_MARCA = {
 };
 
 
-/* Marcas de fusión: nunca se persisten (app.js las borra antes de escribir). */
-const CLAVES_ESTADO = ["_t", "_m", "_fb"];
+/* Marcas de fusión: nunca se persisten (app.js las borra antes de escribir).
+   `_dispositivo` es el identificador INTERNO del dispositivo que guarda: NO se
+   persiste como tal (la app lo escribe en el campo normal `dispositivoId`), es
+   solo el transporte entre app.js y fusionar() para saber de quién es el cambio. */
+const CLAVES_ESTADO = ["_t", "_m", "_fb", "_dispositivo"];
+
+/* Campo NORMAL del documento que dice qué dispositivo guardó al final. Los
+   folios viejos no lo traen: por eso nunca se exige (ver contenidoValido() de
+   firestore.rules — las reglas no lo limitan ni lo prohíben). Si llega algo raro
+   (no texto), se normaliza a texto y se acota a 128 caracteres. */
+export function dispositivoDe(doc) {
+  const v = doc && doc.dispositivoId;
+  if (typeof v !== "string") return "";
+  return v.slice(0, 128);
+}
 
 /* Paso que cierra el ciclo de conteos (el último de la captura). Es el valor de
    ULTIMO_PASO en esquema.js: aquí se usa un nombre local para que fusion.js siga
@@ -204,7 +217,11 @@ export function firmar(doc) {
     CLAVES_ESTADO.forEach((k) => { delete copia[k]; });
     return copia;
   });
-  delete d._m;
+  CLAVES_ESTADO.forEach((k) => { delete d[k]; });
+  /* `dispositivoId` debe ser texto corto (o no existir): un valor raro nunca
+     debe llegar a Firestore (las reglas no lo validan y quedaría basura). */
+  const disp = dispositivoDe(d);
+  if (disp) d.dispositivoId = disp; else delete d.dispositivoId;
   d._fb = firma(d);
   return d;
 }
@@ -377,6 +394,12 @@ export function fusionar(remoto, local, sello) {
   out.actualizadoPor = s.por;
   out.actualizadoEn = s.en;
   out.actualizado = marcaTiempo(s.en);
+  /* --- Dispositivo que guarda: el ID INTERNO de quien escribe, NUNCA el del
+     documento remoto (heredarlo haría creer a los demás que el cambio es suyo).
+     Si no se pasa (`s.dispositivo`), se conserva el remoto para no perder el
+     dato de los documentos que ya lo traían. --- */
+  const disp = s.dispositivo != null ? String(s.dispositivo).slice(0, 128) : dispositivoDe(r);
+  if (disp) out.dispositivoId = disp; else delete out.dispositivoId;
 
   /* --- Campos opcionales heredados de documentos viejos: solo si siguen válidos. --- */
   const linea = r.linea != null ? r.linea : l.linea;
@@ -388,6 +411,152 @@ export function fusionar(remoto, local, sello) {
   const listaBorradas = [...borradas.values()].sort((a, b) => (a.pid < b.pid ? -1 : 1));
   if (listaBorradas.length) out.borradas = listaBorradas;
   return out;
+}
+
+/* ===== Fusión de PANTALLA (cambio remoto mientras se captura) =====
+   `fusionarPantalla(remoto, pantalla, base, sello)`: lo que debe verse EN PANTALLA
+   cuando llega un documento del servidor que NO es un eco propio.
+   Antes, con un campo enfocado (o con cambios sin guardar), el documento remoto
+   solo se anotaba en `folioRemoto` y no se mostraba hasta recargar. Ahora:
+     1) Se parte del REMOTO fusionado con la BASE (lo último confirmado por este
+        dispositivo): se aplica EXACTAMENTE lo que cambió el otro, también un
+        vaciado deliberado suyo.
+     2) Encima se re-aplican los campos que ESTE dispositivo tiene pendientes de
+        confirmar (`marcasPendientes`): lo tecleado aquí no se pierde aunque no
+        esté guardado; al salvar, fusionar() decide y escribe.
+     3) El `paso` de la pantalla se respeta (el paso lo decide quien guarda).
+     4) `actualizadoEn`/`actualizado` son los del REMOTO (sello del SERVIDOR): al
+        guardar este dispositivo, fusionar() verá el remoto como MÁS NUEVO y no
+        pisará con valores viejos.
+   `base` puede ser null (folio aún sin confirmar): todo lo de la pantalla cuenta
+   como pendiente. */
+export function fusionarPantalla(remoto, pantalla, base, sello) {
+  const r = remoto || {};
+  const l = pantalla || {};
+  const s = sello || {};
+  /* `pasoFijo`: el paso de la pantalla que NO se debe mover aunque el otro
+     dispositivo haya cambiado de paso (p. ej. hay un campo con el cursor: cambiar
+     de paso cerraría la pantalla que se está usando). */
+  const pasoFijo = sello && sello.pasoFijo != null ? Math.trunc(Number(sello.pasoFijo)) : null;
+  /* El documento que ACABA DE LLEGAR es, por definición, más nuevo que la base
+     confirmada: se le da un sello mayor que el de la base para que `fusionar()`
+     aplique TODO lo suyo (también cuando los sellos vienen en texto o coinciden
+     por llegar en el mismo milisegundo). Los sellos buenos se restauran después. */
+  const tBase = marcaTiempo(base && base.actualizadoEn) || marcaTiempo(base && base.actualizado) || 0;
+  const tRem = marcaTiempo(r.actualizadoEn) || marcaTiempo(r.actualizado) || 0;
+  const tFijo = Math.max(tBase, tRem) + 1;
+  const remRem = Object.assign({}, r, { actualizadoEn: tFijo, actualizado: tFijo });
+  const baseRem = base ? Object.assign({}, base, { actualizadoEn: 0, actualizado: 0 }) : null;
+  const out = fusionar(remRem, baseRem || l, s);
+  out.actualizadoEn = r.actualizadoEn;
+  out.actualizado = r.actualizado;
+  /* El contador real es el del remoto: `fusionar` pudo tomar `rev` de la base. */
+  out.rev = Math.max(Number(r.rev) || 0, Number(l.rev) || 0);
+  /* LO QUE EL OTRO CAMBIÓ, TAL CUAL (también si lo VACIÓ a propósito): `fusionar()`
+     no pisa un valor capturado con un vacío porque no puede distinguir un vaciado
+     deliberado de una pantalla vieja. Aquí SÍ se sabe: si el remoto difiere de la
+     base confirmada, ese es un cambio real del otro dispositivo y se muestra. */
+  if (base) {
+    for (const c of CAMPOS_CABECERA) {
+      const vr = r[c] == null ? "" : String(r[c]);
+      const vb = base[c] == null ? "" : String(base[c]);
+      if (vr !== vb) out[c] = r[c] == null ? "" : r[c];
+    }
+  }
+  const pend = marcasPendientes(l, base);
+  const ca = Array.isArray(pend.cabecera) ? pend.cabecera : [];
+  for (const c of CAMPOS_CABECERA) {
+    if (ca.includes(c)) out[c] = l[c] == null ? "" : l[c];
+  }
+  /* `paso`: el de la PANTALLA solo si el usuario lo movió de lo confirmado
+     (`base`); si no lo tocó, manda el remoto (así el paso del otro dispositivo se
+     ve al instante). La decisión al GUARDAR sigue siendo del que guarda: `fusionar()`
+     ya toma el paso local. `finalizadoEn`: se conserva la marca más antigua (la
+     primera vez que llegó al Paso 5 no se pierde). */
+  const pasoBase = base && pasoValido(base.paso) ? Math.trunc(Number(base.paso)) : null;
+  const pasoPant = pasoValido(l.paso) ? Math.trunc(Number(l.paso)) : null;
+  const pasoRem = pasoValido(r.paso) ? Math.trunc(Number(r.paso)) : null;
+  if (pasoFijo != null && pasoValido(pasoFijo)) out.paso = pasoFijo;                       /* hay un campo en uso: no se cambia de paso */
+  else if (pasoPant != null && pasoBase != null && pasoPant !== pasoBase) out.paso = pasoPant;  /* el usuario movió el paso aquí */
+  else if (pasoRem != null && base) out.paso = pasoRem;                                    /* no lo tocó: manda el remoto */
+  else if (pasoPant != null) out.paso = pasoPant;
+  const finPant = marcaTiempo(l.finalizadoEn);
+  const finBase = marcaTiempo(base && base.finalizadoEn);
+  const finOut = marcaTiempo(out.finalizadoEn);
+  const fin = Math.max(finPant, finBase, finOut);
+  if (fin > 0) out.finalizadoEn = fin;
+
+  /* Partidas: orden de la pantalla (el usuario puede estar viendo una fila), sin
+     perder las filas que solo existen en el remoto; y a cada fila se le aplican
+     los campos pendientes de ESTE dispositivo. */
+  const enOut = new Map(asignarPids(out.partidas).map((p) => [p.pid, p]));
+  const enPant = new Map(asignarPids(l.partidas).map((p) => [p.pid, p]));
+  const orden = [];
+  const vistos = new Set();
+  for (const p of asignarPids(l.partidas)) if (!vistos.has(p.pid)) { orden.push(p.pid); vistos.add(p.pid); }
+  for (const p of asignarPids(out.partidas)) if (!vistos.has(p.pid)) { orden.push(p.pid); vistos.add(p.pid); }
+  const partidas = [];
+  const enRem = new Map(asignarPids(r.partidas).map((p) => [p.pid, p]));
+  const enBase = new Map(asignarPids(base && base.partidas).map((p) => [p.pid, p]));
+  for (const pid of orden) {
+    const po = enOut.get(pid);
+    const pp = enPant.get(pid);
+    if (!po) { if (pp) partidas.push(Object.assign({}, pp)); continue; }
+    if (!pp) { partidas.push(Object.assign({}, po)); continue; }
+    const mezcla = Object.assign({}, po);
+    /* Lo que el otro cambió en esta fila (incluido un vaciado deliberado) se ve. */
+    const pr = enRem.get(pid);
+    const pb = enBase.get(pid);
+    if (base && pr && pb) {
+      for (const c of CAMPOS_PARTIDA) {
+        const vr = pr[c] == null ? "" : String(pr[c]);
+        const vb = pb[c] == null ? "" : String(pb[c]);
+        if (vr !== vb) mezcla[c] = pr[c] == null ? "" : pr[c];
+      }
+    }
+    const pendCampos = Array.isArray(pend.partidas[pid]) ? pend.partidas[pid] : [];
+    for (const c of pendCampos) if (CAMPOS_PARTIDA.includes(c)) mezcla[c] = pp[c] == null ? "" : pp[c];
+    mezcla.real = recalcularReal(mezcla);
+    partidas.push(mezcla);
+  }
+  out.partidas = partidas;
+  return out;
+}
+
+/* ¿Qué campos tiene PENDIENTES este dispositivo (tocados aquí y todavía distintos
+   de lo último confirmado en el servidor)? Devuelve `{ cabecera: [...], partidas:
+   { pid: [...campos] } }`. Una marca `_m` deja de contar cuando el valor ya
+   coincide con el confirmado (`base`): así el eco propio del autoguardado no se
+   confunde con un cambio pendiente que deba re-aplicarse. */
+export function marcasPendientes(pantalla, base) {
+  const l = pantalla || {};
+  const b = base || {};
+  const cabecera = [];
+  const marcCab = cabeceraMarcada(l);
+  for (const c of CAMPOS_CABECERA) {
+    if (!marcCab.includes(c)) continue;
+    const vl = l[c] == null ? "" : String(l[c]);
+    const vb = b[c] == null ? "" : String(b[c]);
+    /* Pendiente = marcado aquí Y con un valor DISTINTO del confirmado. Cuando el
+       valor vuelve a coincidir con lo confirmado (p. ej. el eco del propio
+       autoguardado), ya no hay nada pendiente y no se re-aplica sobre el remoto. */
+    if (vl !== vb) cabecera.push(c);
+  }
+  const partidas = {};
+  const basePorPid = new Map(asignarPids(b.partidas).map((p) => [p.pid, p]));
+  for (const p of asignarPids(l.partidas)) {
+    const bp = basePorPid.get(p.pid);
+    const lista = camposMarcados(p, p.pid, l) || [];
+    const pend = [];
+    for (const c of CAMPOS_PARTIDA) {
+      if (!lista.includes(c)) continue;
+      const vl = p[c] == null ? "" : String(p[c]);
+      const vb = bp && bp[c] != null ? String(bp[c]) : "";
+      if (vl !== vb) pend.push(c);
+    }
+    if (pend.length) partidas[p.pid] = pend;
+  }
+  return { cabecera, partidas };
 }
 
 /* Marca una partida como borrada: devuelve la lista de bajas actualizada.
@@ -402,7 +571,10 @@ export function marcarBorrada(borradas, pid, cuando) {
 /* Firma ligera del documento para detectar cambios (usada para decidir si hay
    algo que guardar). No pretende ser un hash criptográfico. Incluye `motivo` y
    `comentario` de cada partida: si se dejaran fuera, escribir un motivo no
-   cambiaría la huella y el autoguardado no lo subiría (se perdería al cerrar). */
+   cambiaría la huella y el autoguardado no lo subiría (se perdería al cerrar).
+   `dispositivoId` NO entra: es la firma de quién guardó, no un cambio de datos
+   (si entrara, cada eco remoto o cada guardado ajeno parecería "cambio propio
+   sin guardar" y dispararía autoguardados inútiles). */
 export function firma(doc) {
   const d = doc || {};
   const ps = asignarPids(d.partidas)

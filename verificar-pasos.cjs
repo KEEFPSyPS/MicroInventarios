@@ -19,7 +19,7 @@
  *
  * El código de la app vive en app.js (módulo ES); aquí se importa tal cual, se
  * quitan sus `import` y se sustituyen por stubs (Firebase y la config del test). */
-const { test } = require("node:test");
+const { test, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const vm = require("vm");
@@ -63,15 +63,27 @@ code = esquemaJS + "\n" + depuracionJS + "\n" + reporteJS + "\n" + historialJS +
      `__transaccionFn` permite que los tests simulen rechazos de Firestore
      (permission-denied, red); se declara aquí porque los stubs de Firebase van
      todos con `var` para no chocar con el `const` del script real. */
-  "doc=()=>({}),__transaccionFn=null;" +
+  "doc=(_db, ...ruta)=>({ruta}),__transaccionFn=null;" +
   "globalThis.__setTx=f=>{ globalThis.__transaccionFn=f; };" +
   "globalThis.__resetTx=()=>{ globalThis.__transaccionFn=null; };\n" +
   /* El stub base se captura en una constante declarada ANTES de exponer el
      envoltorio: `__transaccionFn`/`runTransaction` viven en el objeto global y
-     el envoltorio se leería a sí mismo (RangeError de recursión). */
-  "const __txBase=async(_db,fn)=>await fn({get:()=>Promise.resolve({exists:()=>!!globalThis.__remoto," +
-  "data:()=>globalThis.__remoto})," +
-  "set:(ref,datos)=>{ globalThis.__capturado={ref,datos}; }});" +
+     el envoltorio se leería a sí mismo (RangeError de recursión).
+     IMPORTANTE: la transacción real escribe EN EL SERVIDOR y `store.save()` devuelve
+     el documento que quedó (`escrito`) para usarlo como BASE confirmada. Por eso el
+     stub imita al SDK: tras `set()`, la lectura siguiente (`get`) devuelve ya el
+     documento escrito (antes se quedaba con el remoto viejo y la app creía que el
+     servidor tenía otra cosa distinta a lo que acababa de guardar). */
+  "const __txBase=async(_db,fn)=>{ let __ultimo=null; let __escribio=false; let __ruta=null;" +
+  "  const __mismoDoc=()=>{ const r=globalThis.__remoto; if(!r) return false;" +
+  "    if(!__ruta || __ruta.length<2) return true; return r.id===__ruta[__ruta.length-1] || !('id' in r); };" +
+  "  await fn({get:(ref => { __ruta = (ref && ref.ruta) || null; return Promise.resolve({exists:()=>!!(__ultimo||(__mismoDoc() && globalThis.__remoto))," +
+  "    data:()=>JSON.parse(JSON.stringify(__ultimo||((__mismoDoc() && globalThis.__remoto)||null)))}); }) ," +
+  "    set:(ref,datos)=>{ __ruta = (ref && ref.ruta) || __ruta; globalThis.__capturado={ref,datos}; __escribio=true; __ultimo=JSON.parse(JSON.stringify(datos)); }," +
+  "    delete:()=>{ globalThis.__capturado={ref:null,datos:null}; __escribio=true; } });" +
+  "  if(__escribio){ globalThis.__remoto = JSON.parse(JSON.stringify(__ultimo)); }" +
+  "  return __escribio ? __ultimo : null; };" +
+  "globalThis.__resetNube=()=>{ globalThis.__remoto=null; globalThis.__capturado=null; globalThis.__snapCb=null; };" +
   "globalThis.runTransaction=async(_db,fn)=>await (globalThis.__transaccionFn||__txBase)(_db,fn);\n" +
   /* `marcarCampo` y `camposMarcados` son funciones de fusion.js: el sandbox evalúa
      TODO en el mismo contexto vm, así que se exponen juntas para que los tests
@@ -245,6 +257,28 @@ vm.runInContext([
 ].join("\n"), sandbox);
 const app = sandbox.app;
 const A = app.A;
+
+/* Aislamiento entre pruebas: el "servidor" simulado (__remoto), lo capturado, la
+   escucha activa y los listeners del DOM no deben arrastrarse de una prueba a otra.
+   Desde que la transacción escribe de verdad en el servidor del stub (para que
+   `store.save()` devuelva el documento que quedó como BASE confirmada), sin esto
+   una prueba veía el folio que dejó la anterior. */
+beforeEach(() => {
+  if (typeof sandbox.__resetNube === "function") sandbox.__resetNube();
+  sandbox.__remoto = null;
+  sandbox.__capturado = null;
+  sandbox.__snapCb = null; sandbox.__snapLlamadas = 0;
+  /* Se corta la escucha del folio (sin pasar por marcarFolioBorrado: no hay
+     snapshot inexistente de por medio) y se olvida el bloqueo "folio eliminado". */
+  try {
+    vm.runInContext(
+      "if(_cancelarFolio){ try{ _cancelarFolio(); }catch(e){} } _cancelarFolio=null; _folioId=null;" +
+      " folioRemoto=null; folioDesconocido=false; editadoPor='';" +
+      " if(encontrado){ encontrado=false; rechazoGuardado='';" +
+      "   if(autoguardadoMsg===AVISO_FOLIO_BORRADO) autoguardadoMsg=''; }",
+      sandbox);
+  } catch (e) { /* aún sin dominio cargado */ }
+});
 
 test("arranque y modelo de pasos (PV/BR, sin SICAR)", async () => {
 ok(app.cloud === true, "la app arrancó en modo nube (con la config del test)");
@@ -1400,29 +1434,29 @@ test("store.save() guarda por transacción y fusiona sin copiar sellos ajenos", 
 
 /* ===== Escucha en vivo del folio abierto (onSnapshot) =====
    Cuando OTRO dispositivo edita el mismo folio, la pantalla debe enterarse sin
-   recargar; y si aquí hay captura en curso, NUNCA se debe pisar lo tecleado. */
+   recargar; y si aqui hay captura en curso, NUNCA se debe pisar lo tecleado.
+   USUARIO UNICO: todos usan la MISMA cuenta, asi que el "otro" se reconoce por el
+   identificador INTERNO del dispositivo (dispositivoId), nunca por el correo. */
 test("la escucha en vivo adopta el cambio ajeno solo si no hay captura en curso", async () => {
   const r = JSON.parse(await vm.runInContext(
     "(async function(){" +
-    /* Se abre un folio con la sesión de Ana. */
     "  usuario = { uid:'u-ana', email:'ana@ejemplo.mx', emailVerified:true };" +
+    "  const D_ANA = idDispositivo();" +
+    "  const D_BETO = 'dsp_otro_dispositivo_1234';" +
     "  A = normalizar({ id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx', fecha:'2026-06-10'," +
     "    proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:3, creado:1," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'8', realPV:'4', realBR:'4', real:'8' } ] });" +
-    "  A._fb = 'descargado-del-servidor';" +   /* lo abierto es la copia EXACTA del servidor */
+    "  A._fb = 'descargado-del-servidor';" +
+    "  A._base = JSON.parse(JSON.stringify(A));" +
+    "  A.dispositivoId = D_ANA;" +
     "  vista = 'nueva'; msg = '';" +
-    "  A.hist = huella(A);" +             /* sin cambios pendientes: se puede pisar */
+    "  A.hist = huella(A);" +
     "  suscribirFolio('A-LIVE');" +
     "  const cb = globalThis.__snapCb;" +
     "  globalThis.__snapCb = null;" +
-    "  const out = { hayCallback: typeof cb === 'function' };" +
-    /* 0) El SDK SIEMPRE entrega primero el estado actual: para un folio ABIERTO,
-       ese primer disparo es el eco de lo descargado (ya está en pantalla). No
-       puede contar como edición ajena ni pisar lo abierto. La escucha solo se
-       compara contra un documento REMOTO conocido: mientras no lo haya, el
-       primer disparo solo se guarda como estado del servidor. */
+    "  const out = { hayCallback: typeof cb === 'function', mismoDisp: esDeOtro({ dispositivoId: D_ANA }), otroDisp: esDeOtro({ dispositivoId: D_BETO }), sinDisp: esDeOtro({}) };" +
     "  const eco = { id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx', fecha:'2026-06-10'," +
-    "    proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:3, creado:1," +
+    "    proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:3, creado:1, dispositivoId: D_ANA," +
     "    actualizadoPor:'ana@ejemplo.mx', actualizadoEn: 'w'," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'8', realPV:'4', realBR:'4', real:'8' } ] };" +
     "  out.ecoAvisoPrevio = avisoRemoto();" +
@@ -1435,35 +1469,28 @@ test("la escucha en vivo adopta el cambio ajeno solo si no hay captura en curso"
     "  out.ecoEditadoPor = editadoPor;" +
     "  out.ecoBorrado = encontrado;" +
     "  out.ecoAutos = globalThis.__autos || 0;" +
-    /* El eco de la apertura deja el documento como el último estado del servidor:
-       es lo que permite reconocer los cambios ajenos posteriores. */
     "  out.remotoInicial = !!(folioRemoto && folioRemoto.actualizadoPor === 'ana@ejemplo.mx');" +
-    /* 1) Cambio hecho por OTRO: como no hay nada pendiente, se adopta y se repinta. */
     "  cb({ exists:()=>true, data:()=>({ id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx'," +
-    "    fecha:'2026-06-10', proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:4, creado:1," +
-    "    actualizadoPor:'beto@ejemplo.mx', actualizadoEn: 'x'," +
+    "    fecha:'2026-06-10', proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:4, creado:1, dispositivoId: D_BETO," +
+    "    actualizadoPor:'ana@ejemplo.mx', actualizadoEn: 'x'," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'9', realPV:'5', realBR:'4', real:'9' } ] }) });" +
     "  out.adoptadoRecib = A.partidas[0].recib;" +
     "  out.autosTrasBeto = globalThis.__autos || 0;" +
     "  out.pasoTrasAdoptar = A.paso;" +
     "  out.avisoTrasAdoptar = avisoRemoto();" +
-    /* render() CONSUME msg (lo pinta y lo limpia): el texto se comprueba en pantalla. */
-    "  out.msgEnPantalla = (nodo('app').innerHTML.match(/lo actualizó beto@ejemplo\\.mx/) || [''])[0];" +
-    /* 2) Ahora SÍ hay captura en curso (la huella difiere del respaldo): el cambio
-        ajeno NO debe pisar lo tecleado; solo se avisa. */
-    "  A.partidas[0].recib = '7';" +     /* el usuario teclea sin guardar todavía */
+    "  out.avisoTexto = AVISO_OTRO_DISPOSITIVO;" +
+    "  A.partidas[0].recib = '7'; marcarPartida(0, 'recib');" +
     "  cb({ exists:()=>true, data:()=>({ id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx'," +
-    "    fecha:'2026-06-10', proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:5, creado:1," +
-    "    actualizadoPor:'beto@ejemplo.mx', actualizadoEn: 'y'," +
+    "    fecha:'2026-06-10', proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:5, creado:1, dispositivoId: D_BETO," +
+    "    actualizadoPor:'ana@ejemplo.mx', actualizadoEn: 'y'," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'2', realPV:'1', realBR:'1', real:'2' } ] }) });" +
     "  out.tecleado = A.partidas[0].recib;" +
     "  out.pasoSinPisar = A.paso;" +
     "  out.aviso = avisoRemoto();" +
-    /* 3) Un eco de MI PROPIO guardado no debe marcar "editado por otro". */
     "  desuscribirFolio(); suscribirFolio('A-LIVE');" +
     "  out.autosAntes = globalThis.__autos || 0;" +
     "  globalThis.__snapCb({ exists:()=>true, data:()=>({ id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx'," +
-    "    fecha:'2026-06-10', proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:5, creado:1," +
+    "    fecha:'2026-06-10', proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:5, creado:1, dispositivoId: D_ANA," +
     "    actualizadoPor:'ana@ejemplo.mx', actualizadoEn: 'z'," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'7', realPV:'5', realBR:'2', real:'7' } ] }) });" +
     "  out.avisoPropio = avisoRemoto();" +
@@ -1471,31 +1498,27 @@ test("la escucha en vivo adopta el cambio ajeno solo si no hay captura en curso"
     "  out.cancelado = globalThis.__snapCancel === 1;" +
     "  return JSON.stringify(out);" +
     "})()", sandbox));
+  ok(r.hayCallback === true, "suscribirFolio registra la escucha en vivo");
+  ok(r.mismoDisp === false && r.otroDisp === true && r.sinDisp === true,
+     "el cambio ajeno se decide por dispositivoId, NO por correo (mismo=" + r.mismoDisp + " otro=" + r.otroDisp + " sinCampo=" + r.sinDisp + ")");
   ok(r.ecoBorrado === false, "el eco de una copia viva no debe confundirse con un folio eliminado");
   ok(r.ecoAutos === r.autosAntes && r.autosAntes === r.autosDespues,
      "el eco de la descarga no dispara ninguna escritura nueva (disparos: " + r.autosDespues + ")");
-  /* Eco de la descarga inicial: NO es una edición ajena, así que no se anuncia en
-     rojo ni se fija `editadoPor` (nadie de fuera tocó el folio). */
-  ok(r.ecoEditadoPor === "",
-     "el eco de lo descargado no marca a nadie como editor ajeno → '" + r.ecoEditadoPor + "'");
-  ok(r.ecoPuedoPisar === true, "el eco de la descarga llega con la huella en paz (había margen para adoptar)");
+  ok(r.ecoEditadoPor === "", "el eco de lo descargado no marca aviso de otro dispositivo -> '" + r.ecoEditadoPor + "'");
+  ok(r.ecoPuedoPisar === true, "el eco de la descarga llega con la huella en paz (habia margen para adoptar)");
   ok(r.ecoRecib === "8" && r.ecoPaso === 3, "el eco de la descarga no toca ni los datos ni el paso");
-  ok(r.ecoAviso === "" || r.ecoAviso === undefined,
-     "el primer snapshot (eco de lo descargado) no se marca como edición ajena → '" + r.ecoAviso + "'");
-  /* Eco de la propia sesión: `editadoPor` queda vacío (nadie de fuera editó) y NO se
-     pinta ningún aviso. */
-  ok(r.remotoInicial === true, "el eco de la apertura queda como último estado conocido del servidor");
+  ok(r.ecoAviso === "" || r.ecoAviso === undefined, "el primer snapshot no se marca como edicion ajena -> '" + r.ecoAviso + "'");
+  ok(r.remotoInicial === true, "el eco de la apertura queda como ultimo estado conocido del servidor");
   ok(r.autosTrasBeto === r.autosAntes, "adoptar el cambio ajeno no dispara tampoco una escritura");
-  /* El eco de la descarga NO debe confundir el primer cambio ajeno real con el eco
-     propio: si eso pasara, la pantalla se quedaría con datos viejos. */
-  ok(r.adoptadoRecib === "9", "sin captura en curso, se ADOPTA el cambio ajeno (recib → " + r.adoptadoRecib + ")");
+  ok(r.adoptadoRecib === "9", "sin captura en curso, se ADOPTA el cambio ajeno (recib -> " + r.adoptadoRecib + ")");
   ok(r.pasoTrasAdoptar === 4, "con la pantalla adoptada, el paso avanza al del servidor: " + r.pasoTrasAdoptar);
-  ok(r.avisoTrasAdoptar === "", "al adoptar los cambios no queda ningún aviso de edición ajena");
-  ok(/lo actualizó beto@ejemplo\.mx/.test(r.msgEnPantalla), "el mensaje en pantalla nombra a quien actualizó el folio: " + r.msgEnPantalla);
+  ok(r.avisoTexto === "Actualizado desde otro dispositivo", "el aviso es el pedido: " + r.avisoTexto);
+  ok(/Actualizado desde otro dispositivo/.test(r.avisoTrasAdoptar || ""), "el aviso visible dice que lo actualizo otro dispositivo: " + r.avisoTrasAdoptar);
   ok(r.tecleado === "7", "con captura en curso NO se pisa lo tecleado: recib sigue siendo " + r.tecleado);
   ok(r.pasoSinPisar === 4, "tampoco cambia el paso mientras se captura: " + r.pasoSinPisar);
-  ok(/beto@ejemplo\.mx/.test(r.aviso), "pero sí se avisa de la edición ajena: " + r.aviso);
-  ok(r.avisoPropio === "", "un eco del propio guardado no se marca como edición ajena");
+  ok(/Actualizado desde otro dispositivo/.test(r.aviso || ""), "pero si se avisa: " + r.aviso);
+  ok(!/beto|ana@ejemplo/.test(r.aviso || ""), "el aviso NO nombra correos (todos usan la misma cuenta)");
+  ok(r.avisoPropio === "", "un eco del propio guardado no se marca como edicion ajena");
   ok(r.cancelado === true, "desuscribirFolio() cancela la escucha anterior");
 });
 

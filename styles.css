@@ -108,6 +108,14 @@ tr.hall td{background:var(--badbg)}
 .kpi{border:1px solid var(--line);border-radius:4px;padding:10px 12px}.kpi span{display:block;font-size:13px;color:var(--mut)}.kpi strong{font:700 28px "Barlow Condensed",sans-serif}
 .kpi.bad{background:var(--badbg)}.kpi.ok{background:var(--okbg)}
 .msg{margin-top:12px;padding:10px 12px;border-radius:4px;background:var(--acc2)}
+/* Aviso flotante de "Actualizado desde otro dispositivo": vive FUERA de #app para
+   mostrarlo sin reconstruir la pantalla de captura (no quita el foco ni mueve el
+   cursor). Se muestra como una pastilla discreta en una esquina. */
+.aviso-remoto{position:fixed;right:16px;bottom:16px;z-index:40;max-width:calc(100vw - 32px);
+  padding:8px 14px;border-radius:14px;background:var(--okbg);color:var(--ok);
+  border:1px solid #bcdfca;font:600 13px Barlow,Arial,sans-serif;pointer-events:none;
+  box-shadow:0 2px 10px rgba(27,36,48,.12)}
+.aviso-remoto.on{display:block}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:end}
 /* ===== Inicio de sesión ===== */
 #login{position:fixed;inset:0;background:var(--bg);display:none;align-items:center;justify-content:center;padding:20px;z-index:50}
