@@ -18,6 +18,9 @@
 /* El criterio de «folio terminado» (pasos 1–4 + haber llegado al Paso 5) vive en
    esquema.js y lo comparten app.js, el Historial, el PDF y las pruebas. */
 import { folioTerminado } from "./esquema.js";
+/* Cronómetro de conteo (Fase 2): texto de los tiempos por folio (Paso 3, Paso 4
+   y total) o "Sin registro" en folios anteriores. Ver crono.js. */
+import { tieneCrono, formatearMs, msPaso, msTotal } from "./crono.js";
 
 /* Estilos de jsPDF para no repetir números mágicos en cada llamada. */
 const M = 40;                      /* margen */
@@ -76,6 +79,18 @@ export function notaDePartida(p) {
   if (motivo) partes.push("Motivo: " + motivo);
   if (comentario) partes.push("Comentario: " + comentario);
   return partes.join("\n");
+}
+
+/* Texto del cronómetro para un folio (arriba de la tabla de artículos en el PDF):
+   "Tiempo: Paso 3 X · Paso 4 Y · Total Z", o "Tiempo: Sin registro" en folios
+   anteriores que no tienen datos de cronómetro. Se congela el tramo activo (si
+   lo hay) con `ahora` para que el PDF muestre un valor estable. */
+export function textoTiempoFolio(a, ahora) {
+  if (!tieneCrono(a)) return "Tiempo: Sin registro";
+  const t = ahora == null ? Date.now() : ahora;
+  return "Tiempo: Paso 3 " + formatearMs(msPaso(a, 3, t)) +
+    " · Paso 4 " + formatearMs(msPaso(a, 4, t)) +
+    " · Total " + formatearMs(msTotal(a, t));
 }
 
 /* Nombre del archivo: un folio concreto o el reporte del día. */
@@ -151,8 +166,11 @@ export function dibujarReporte(list, titulo, d) {
     d.setFont("helvetica", "normal");
     d.setFontSize(9);
     d.text(`Responsable: ${a.email || a.encargado || "—"}    Verificó: ${a.verificador || "—"}`, M, y + 13);
+    /* CRONÓMETRO (Fase 2): por folio, ARRIBA de la tabla de artículos. Un folio
+       anterior sin crono muestra "Sin registro". */
+    d.text(textoTiempoFolio(a), M, y + 26);
     d.autoTable({
-      startY: y + 20,
+      startY: y + 34,
       margin: { left: M, right: M },
       theme: "grid",
       styles: { fontSize: 8, cellPadding: 4 },

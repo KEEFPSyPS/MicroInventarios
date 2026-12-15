@@ -478,12 +478,14 @@ var window = globalThis;
 /* Un dispositivo: la app real con su reloj (desfase en minutos) y su nube. */
 function dispositivo(usuario, desfase) {
   let code = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8").replace(/^import [^;]+;$/gms, "");
-  const fusionJS = fs.readFileSync(path.join(__dirname, "..", "fusion.js"), "utf8").replace(/^export /gm, "");
-  /* Módulos puros que app.js importa (esquema, purga, reporte e historial): sin
-     `export` ni `import` para que sus funciones queden en el contexto vm del
-     dispositivo (historial.js y reporte.js importan de esquema.js, que aquí ya
-     está declarado en el mismo ámbito). */
-  const puros = ["esquema.js", "depuracion.js", "reporte.js", "historial.js"]
+  const fusionJS = fs.readFileSync(path.join(__dirname, "..", "fusion.js"), "utf8")
+    .replace(/^export /gm, "")
+    .replace(/^import [^;]+;$/gm, "");
+  /* Módulos puros que app.js importa (esquema, purga, reporte, historial y el
+     cronómetro): sin `export` ni `import` para que sus funciones queden en el
+     contexto vm del dispositivo (historial.js y reporte.js importan de
+     esquema.js, que aquí ya está declarado en el mismo ámbito). */
+  const puros = ["esquema.js", "depuracion.js", "reporte.js", "historial.js", "crono.js"]
     .map((f) => fs.readFileSync(path.join(__dirname, "..", f), "utf8")
       .replace(/^export /gm, "")
       .replace(/^export\{[^}]*\};?$/gm, "")
@@ -1025,4 +1027,71 @@ test("PANTALLA · escribir aquí y a la vez en otro dispositivo: no se pierde lo
   assert.equal(estado.doc.partidas[0].realPV, "4", "se guardó lo que tecleó D2");
   assert.equal(estado.doc.partidas[0].codigo, "C-DE-D1", "y NO se perdió lo que agregó D1");
   assert.equal(estado.doc.dispositivoId, d2.ctx("idDispositivo()"), "el documento queda con el ID del que guardó al final (D2)");
+});
+
+/* ============ 12) CRONÓMETRO (Fase 2) con DOS dispositivos abiertos ============
+   El tiempo cuenta UNA SOLA VEZ aunque los dos tengan el folio abierto a la vez:
+   el tramo activo es único y compartido (fusionarCrono en fusion.js). Se prueba
+   contra el emulador real con guardados por transacción (la MISMA ruta que app.js). */
+test("CRONÓMETRO: dos dispositivos con el folio abierto NO duplican el tiempo en Firestore", async () => {
+  const cronoMod = await import("../crono.js");
+  const id = "sim-crono-2disp";
+  const db1 = cliente("u-d1", CUENTA);
+  const db2 = cliente("u-d2", CUENTA);
+  /* D1 abre el folio en Paso 3 con el primer dato: inicia el cronómetro (ancla 1000). */
+  const c0 = cronoMod.aplicarReglasCrono({ paso: 3, partidas: [{ fact: "10", recib: "8" }] }, 1000, false).crono;
+  const d1Doc = base(id, "u-d1", CUENTA, {
+    dispositivoId: "dsp_d1_cronometro",
+    crono: c0,
+    paso: 3
+  });
+  await guardar(db1, d1Doc, { por: CUENTA, en: dentro(1), dispositivo: "dsp_d1_cronometro" });
+
+  /* D2 ABRE el mismo folio (lee el crono con el tramo compartido). */
+  const snapAbierto = await (async () => {
+    const { getDoc } = require("firebase/firestore");
+    return (await getDoc(doc(db2, "auditorias", id))).data();
+  })();
+  assert.deepEqual(snapAbierto.crono.tramo, { ancla: 1000, paso: 3 }, "D2 ve el tramo compartido");
+
+  /* Pasan 30 s. D2 guarda un cambio de captura: la fusión NO suma 30 s adicionales
+     (el tramo sigue siendo el mismo ancla), y el doc resultante cuenta 30 s, no 60. */
+  const d2Doc = base(id, "u-d1", CUENTA, {
+    dispositivoId: "dsp_d2_cronometro",
+    crono: JSON.parse(JSON.stringify(snapAbierto.crono)),
+    paso: 3,
+    /* D2 captura `recib` distinto y lo MARCA (`_m`): la fusión lo conserva. */
+    _m: { cabecera: [], partidas: { p1: ["recib"] } },
+    partidas: [{ pid: "p1", codigo: "A1", desc: "Uno editado por D2", fact: "10", recib: "7", realPV: "4", realBR: "4", real: "8" }]
+  });
+  await guardar(db2, d2Doc, { por: CUENTA, en: 31000, dispositivo: "dsp_d2_cronometro" });
+
+  const { getDoc } = require("firebase/firestore");
+  const final = (await getDoc(doc(db1, "auditorias", id))).data();
+  assert.deepEqual(final.crono.tramo, { ancla: 1000, paso: 3 }, "un solo tramo con la ancla compartida");
+  assert.equal(final.crono.p3Ms, 0, "nadie cerró el tramo: acumulado sigue en 0");
+  assert.equal(cronoMod.msTotal(final, 31000), 30000, "el tiempo cuenta UNA vez (30 s), no dos veces");
+  assert.equal(final.partidas[0].recib, "7", "el dato de D2 se guardó");
+});
+
+test("CRONÓMETRO: al llegar al 100 % (Paso 5 terminado) el fin es definitivo y no hay tramo", async () => {
+  const cronoMod = await import("../crono.js");
+  const id = "sim-crono-fin";
+  const db = cliente("u-d1", CUENTA);
+  const terminado = {
+    paso: 5,
+    fecha: "2026-06-10", proveedor: "Proveedor SA", folio: id,
+    partidas: [{ codigo: "A1", desc: "Uno", fact: "10", recib: "8", motivo: "faltan 2", realPV: "4", realBR: "4", real: "8" }]
+  };
+  const c = cronoMod.aplicarReglasCrono(Object.assign({ crono: { iniciadoEn: 1000, p4Ms: 0, tramo: { ancla: 50000, paso: 4 } } }, terminado), 90000, true).crono;
+  assert.equal(c.finEn, 90000);
+  assert.equal(c.tramo, null);
+  const docFinal = base(id, "u-d1", CUENTA, Object.assign({ dispositivoId: "dsp_d1_cronometro", crono: c }, terminado));
+  /* El sello va en el PASADO: al llegar al Paso 5, fusionar() fija finalizadoEn y las
+     reglas exigen que no sea una fecha futura (> ahora + 15 min). */
+  await guardar(db, docFinal, { por: CUENTA, en: ahora() - 1000, dispositivo: "dsp_d1_cronometro" });
+  const { getDoc } = require("firebase/firestore");
+  const final = (await getDoc(doc(db, "auditorias", id))).data();
+  assert.equal(final.crono.finEn, 90000, "el fin quedó en Firestore");
+  assert.equal(final.crono.tramo, null, "sin tramo activo tras el fin");
 });

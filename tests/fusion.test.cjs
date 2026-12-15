@@ -261,3 +261,52 @@ test("documentos sin partidas o con partidas nulas no rompen la fusión", async 
   const conNulas = fusionar(doc({ partidas: null }), doc({ partidas: [partida()] }), sello("ana@ejemplo.mx", 5));
   assert.equal(conNulas.partidas.length, 1);
 });
+
+/* ===== CRONÓMETRO (Fase 2): fusión sin duplicar el tiempo ===== */
+test("crono: fusionar() conserva el tramo compartido y no duplica el tiempo de dos dispositivos", async () => {
+  const { fusionar } = await cargar();
+  const { msTotal } = await import("../crono.js");
+  /* Ambos dispositivos abrieron el folio en Paso 3 con el MISMO tramo (ancla 1000). */
+  const cronoA = { iniciadoEn: 1000, finEn: null, p3Ms: 0, p4Ms: 0, tramo: { ancla: 1000, paso: 3 } };
+  const remoto = doc({ crono: cronoA });
+  const local = doc({ crono: JSON.parse(JSON.stringify(cronoA)) });
+  const final = fusionar(remoto, local, sello("ana@ejemplo.mx", 31000));
+  assert.deepEqual(final.crono.tramo, { ancla: 1000, paso: 3 }, "queda UN solo tramo con la ancla compartida");
+  assert.equal(final.crono.p3Ms, 0, "nadie cerró el tramo todavía: acumulado 0");
+  assert.equal(msTotal(final, 31000), 30000, "el tiempo cuenta UNA vez (30 s), no 60 s");
+});
+
+test("crono: fusionar() toma el máximo acumulado y el fin más antiguo; con fin no queda tramo", async () => {
+  const { fusionar } = await cargar();
+  /* A cerró el Paso 3 en 60 s y abrió Paso 4; B todavía cree estar en Paso 3. */
+  const remoto = doc({ crono: { iniciadoEn: 1000, finEn: null, p3Ms: 60000, p4Ms: 0, tramo: { ancla: 61000, paso: 4 } } });
+  const local = doc({ crono: { iniciadoEn: 1000, finEn: null, p3Ms: 15000, p4Ms: 0, tramo: { ancla: 2000, paso: 3 } } });
+  const final = fusionar(remoto, local, sello("ana@ejemplo.mx", 90000));
+  assert.equal(final.crono.p3Ms, 60000, "gana el acumulado mayor");
+  assert.deepEqual(final.crono.tramo, { ancla: 61000, paso: 4 }, "manda el tramo del servidor (remoto)");
+  /* Con fin en el remoto, el tramo se elimina (terminado no vuelve a correr). */
+  const term = fusionar(
+    doc({ crono: { iniciadoEn: 1000, finEn: 90000, p3Ms: 89000, p4Ms: 0, tramo: null } }),
+    local,
+    sello("ana@ejemplo.mx", 95000)
+  );
+  assert.equal(term.crono.finEn, 90000);
+  assert.equal(term.crono.tramo, null, "con fin no queda tramo activo");
+});
+
+test("crono: fusionar() NO agrega `crono` a folios anteriores (sin crono en ambos lados)", async () => {
+  const { fusionar } = await cargar();
+  const final = fusionar(doc(), doc({ paso: 4 }), sello("ana@ejemplo.mx", 5));
+  assert.ok(!("crono" in final), "un folio viejo sigue sin crono (mostrará 'Sin registro')");
+});
+
+test("crono: fusionarPantalla() refleja el crono del otro dispositivo (tramo compartido)", async () => {
+  const { fusionarPantalla } = await cargar();
+  const remoto = doc({ paso: 4, crono: { iniciadoEn: 1000, finEn: null, p3Ms: 60000, p4Ms: 0, tramo: { ancla: 61000, paso: 4 } } });
+  const pantalla = doc({ paso: 4, crono: { iniciadoEn: 1000, finEn: null, p3Ms: 0, p4Ms: 0, tramo: { ancla: 1000, paso: 3 } } });
+  const base = doc({ paso: 3 });
+  const out = fusionarPantalla(remoto, pantalla, base, { por: "ana@ejemplo.mx", en: 70000, dispositivo: "dsp_a" });
+  assert.equal(out.crono.p3Ms, 60000, "la pantalla ve el paso 3 acumulado que registró el otro");
+  assert.equal(out.crono.tramo.paso, 4, "y el tramo activo del paso 4");
+  assert.equal(out.crono.tramo.ancla, 61000);
+});

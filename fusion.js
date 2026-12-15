@@ -53,6 +53,13 @@
  * tests/fusion.test.cjs.
  * ======================================================================== */
 
+/* CRONÓMETRO: fusionarCrono() vive en crono.js (módulo puro con pruebas). Aquí se
+   importa para que fusionar() y fusionarPantalla() NO dupliquen el tiempo entre
+   dos dispositivos abiertos. Antes este archivo no tenía imports; se agrega este
+   único y los tests que cargan fusion.js en un vm (verificar-pasos.cjs / tests)
+   inyectan crono.js junto a fusion.js. */
+import { fusionarCrono } from "./crono.js";
+
 /* Campos de una partida en el orden canónico en que se comparan/escriben.
    `motivo` (Paso 3: motivo de la incidencia) y `comentario` (Paso 4) son texto
    libre por partida; ver esquema.js (TEXTOS_PARTIDA) para sus topes. Se listan
@@ -401,6 +408,14 @@ export function fusionar(remoto, local, sello) {
   const disp = s.dispositivo != null ? String(s.dispositivo).slice(0, 128) : dispositivoDe(r);
   if (disp) out.dispositivoId = disp; else delete out.dispositivoId;
 
+  /* --- CRONÓMETRO (crono.js): se fusiona con fusionarCrono() para que dos
+     dispositivos con el folio abierto NO cuenten el tiempo dos veces (tramo
+     activo único compartido). Es OPCIONAL: un documento viejo sin `crono` sigue
+     sin él (fusionarCrono con ambos vacíos devuelve el vacío → no se escribe). --- */
+  const cronoF = fusionarCrono(r.crono, l.crono);
+  const cronoTiene = !!(cronoF.iniciadoEn || cronoF.finEn || cronoF.p3Ms > 0 || cronoF.p4Ms > 0 || cronoF.tramo);
+  if (cronoTiene) out.crono = cronoF;
+
   /* --- Campos opcionales heredados de documentos viejos: solo si siguen válidos. --- */
   const linea = r.linea != null ? r.linea : l.linea;
   if (linea === "Volkswagen" || linea === "Chevrolet") out.linea = linea;
@@ -485,6 +500,15 @@ export function fusionarPantalla(remoto, pantalla, base, sello) {
   const finOut = marcaTiempo(out.finalizadoEn);
   const fin = Math.max(finPant, finBase, finOut);
   if (fin > 0) out.finalizadoEn = fin;
+
+  /* CRONÓMETRO en pantalla: lo que el otro dispositivo registró (inicio/fin/
+     acumulados/tramo compartido) se VE al instante, fusionado con lo local por
+     fusionarCrono() para no duplicar el tiempo del tramo activo. Si ninguno
+     tiene crono, no se agrega la clave. */
+  const cronoPant = fusionarCrono(r.crono, l.crono);
+  if (cronoPant.iniciadoEn || cronoPant.finEn || cronoPant.p3Ms > 0 || cronoPant.p4Ms > 0 || cronoPant.tramo) {
+    out.crono = cronoPant;
+  }
 
   /* Partidas: orden de la pantalla (el usuario puede estar viendo una fila), sin
      perder las filas que solo existen en el remoto; y a cada fila se le aplican

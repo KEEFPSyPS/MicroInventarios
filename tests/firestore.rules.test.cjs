@@ -791,5 +791,44 @@ test("documento VIEJO sin motivo ni comentario se sigue actualizando (compatibil
   await assertSucceeds(updateDoc(doc(db, "auditorias", "aud-1"), { paso: 4 }));
 });
 
+/* ===================== CRONÓMETRO (Fase 2): campo `crono` OPCIONAL ================= */
+/* `crono` es OPCIONAL y se valida por tipo/rango en cronoValido() de
+   firestore.rules (mismo contrato que esquema.js:cronoValido / crono.js). Los folios
+   anteriores NO lo traen y deben seguir aceptándose; un valor mal formado se rechaza. */
+const CRONO_OK = { iniciadoEn: 1000, finEn: null, p3Ms: 60000, p4Ms: 0, tramo: { ancla: 61000, paso: 4 } };
+
+test("crono: documento con crono bien formado se guarda (permitido)", async () => {
+  const db = ctx("u1", AUTORIZADO).firestore();
+  await assertSucceeds(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", AUTORIZADO, { crono: CRONO_OK })));
+});
+
+test("crono: documento con crono terminado (finEn, sin tramo) se guarda (permitido)", async () => {
+  const db = ctx("u1", AUTORIZADO).firestore();
+  const c = { iniciadoEn: 1000, finEn: 90000, p3Ms: 89000, p4Ms: 0, tramo: null };
+  await assertSucceeds(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", AUTORIZADO, { crono: c })));
+});
+
+test("crono: documento anterior SIN crono se sigue creando y actualizando (compatibilidad)", async () => {
+  const db = ctx("u1", AUTORIZADO).firestore();
+  await assertSucceeds(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", AUTORIZADO)));
+  await assertSucceeds(updateDoc(doc(db, "auditorias", "aud-1"), { paso: 4 }));
+});
+
+test("crono: crono con paso inválido o ancla no entera se rechaza", async () => {
+  const db = ctx("u1", AUTORIZADO).firestore();
+  await assertFails(setDoc(doc(db, "auditorias", "aud-1"),
+    auditoria("u1", AUTORIZADO, { crono: Object.assign({}, CRONO_OK, { tramo: { ancla: 61000, paso: 5 } }) })));
+  await assertFails(setDoc(doc(db, "auditorias", "aud-2"),
+    auditoria("u1", AUTORIZADO, { id: "aud-2", crono: Object.assign({}, CRONO_OK, { tramo: { ancla: "x", paso: 3 } }) })));
+});
+
+test("crono: crono con acumulado negativo o campo desconocido se rechaza", async () => {
+  const db = ctx("u1", AUTORIZADO).firestore();
+  await assertFails(setDoc(doc(db, "auditorias", "aud-1"),
+    auditoria("u1", AUTORIZADO, { crono: Object.assign({}, CRONO_OK, { p3Ms: -1 }) })));
+  await assertFails(setDoc(doc(db, "auditorias", "aud-2"),
+    auditoria("u1", AUTORIZADO, { id: "aud-2", crono: Object.assign({}, CRONO_OK, { extra: 1 }) })));
+});
+
 
 

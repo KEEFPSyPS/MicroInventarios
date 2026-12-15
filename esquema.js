@@ -302,6 +302,49 @@ export function barraAvanceHTML(a, opciones) {
   );
 }
 
+/* ===== CRONÓMETRO DE CONTEO (Fase 2) — contrato ÚNICO =====
+   El documento puede llevar un campo opcional `crono` (ver crono.js y
+   firestore.rules:cronoValido()):
+     crono = {
+       iniciadoEn: int>0 | null,
+       finEn:      int>0 | null,
+       p3Ms:       int>=0,
+       p4Ms:       int>=0,
+       tramo:      null | { ancla: int>0, paso: 3|4 }
+     }
+   Los cinco campos son OPCIONALES a nivel documento (folios anteriores no lo
+   traen y muestran «Sin registro»). Aquí viven los TOPES que replica
+   firestore.rules para que cliente y servidor no se separen. */
+export const CRONO_TOPE_MS = 90 * 24 * 60 * 60 * 1000; /* tope de DURACIÓN (90 días en ms) */
+export const CRONO_CAMPOS = ["iniciadoEn", "finEn", "p3Ms", "p4Ms", "tramo"];
+
+/* ¿El valor del cronómetro cabe en el esquema que validan las reglas? Se usa en
+   guardable*() para no intentar escribir algo que el servidor rechazaría (y así
+   explicar el problema antes que recibir un permission-denied confuso).
+   Los SELLOS (iniciadoEn/finEn/ancla) son marcas de tiempo epoch en ms
+   (int > 0); las DURACIONES (p3Ms/p4Ms) son int >= 0 con tope de 90 días. */
+export function cronoValido(c) {
+  if (c == null) return true;                         /* opcional */
+  if (typeof c !== "object" || Array.isArray(c)) return false;
+  if (Object.keys(c).some((k) => !CRONO_CAMPOS.includes(k))) return false;
+  const esSello = (v) => Number.isInteger(v) && v > 0;
+  const esDuracion = (v) => Number.isInteger(v) && v >= 0 && v <= CRONO_TOPE_MS;
+  for (const k of ["iniciadoEn", "finEn"]) {
+    if (k in c && c[k] !== null && !esSello(c[k])) return false;
+  }
+  for (const k of ["p3Ms", "p4Ms"]) {
+    if (k in c && !esDuracion(c[k])) return false;
+  }
+  if ("tramo" in c && c.tramo !== null) {
+    const t = c.tramo;
+    if (typeof t !== "object" || Array.isArray(t)) return false;
+    if (Object.keys(t).some((k) => k !== "ancla" && k !== "paso")) return false;
+    if (!esSello(t.ancla)) return false;
+    if (t.paso !== 3 && t.paso !== 4) return false;
+  }
+  return true;
+}
+
 /* Recorta un valor a texto de máximo `n` caracteres (sin recortar espacios
    interiores: son datos del usuario). Compartido por app.js y fusion.js para
    que el motivo/comentario que se guarda sea EXACTAMENTE el que validan las

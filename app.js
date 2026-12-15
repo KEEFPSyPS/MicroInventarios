@@ -23,7 +23,10 @@ import {fusionar,fusionarPantalla,marcasPendientes,asignarPids,firmar,firma,marc
    y el avance 0–100 % con semáforo (avanceFolio/barraAvanceHTML), para que la
    pantalla de captura, el Historial y el PDF hablen del MISMO criterio. */
 import {MAX_PARTIDAS,TOPES,ULTIMO_PASO,textoLimitado,textosPartidaValidos,motivoVisible,motivoVigente,tieneComentario,
-        pasoCompleto,folioTerminado,avanceFolio,barraAvanceHTML,textoAvance} from "./esquema.js";
+        pasoCompleto,folioTerminado,avanceFolio,barraAvanceHTML,textoAvance,cronoValido} from "./esquema.js";
+/* Cronómetro de conteo (Fase 2): módulo puro con la política de tramos. Ver crono.js. */
+import {normalizarCrono,aplicarReglasCrono,tieneCrono,formatearMs,msPaso,msTotal,
+        pasoDeCrono} from "./crono.js";
 /* Purga automática de folios vencidos (7 días tras finalizar). Ver depuracion.js.
    `separarVencidos` se usa para purgar SIN lecturas extra cuando el Historial ya
    trajo la lista (una sola lectura de Firestore sirve para las dos cosas). */
@@ -1143,6 +1146,10 @@ async function irAPaso(n){
      (el texto ya está en `A`, así que no se pierde nada). */
   if(paso !== 4) cerrarComentario();
   A.paso = paso;
+  /* CRONÓMETRO: cambiar de paso cierra el tramo anterior y abre el del paso
+     nuevo (si aplica), o fija el fin al llegar al 100 %. Se hace ANTES de pintar
+     y guardar para que el paso y el crono viajen juntos en el mismo guardado. */
+  actualizarCrono();
   render();
   /* En el Historial no se captura; sin sesión no hay escritura posible. */
   if(vista !== "nueva" || !usuario) return false;
@@ -1234,6 +1241,18 @@ function normalizar(a){
      hubiera dejado el 6, un documento antiguo en el Paso 6 quedaría apuntando a
      un paso que ya no existe y la pantalla saldría en blanco. */
   a.paso = Math.min(ULTIMO, Math.max(1, Math.trunc(num(a.paso) || 1)));
+  /* CRONÓMETRO (Fase 2): campo OPCIONAL. Si viene (o se capturó en memoria), se
+     normaliza a la forma exacta del contrato (crono.js) y solo se escribe si
+     tiene algún dato; un folio viejo sin crono sigue SIN la clave (y muestra
+     "Sin registro"). Los acumulados nunca pueden ser negativos y el fin detiene
+     cualquier tramo. */
+  if(a.crono != null){
+    const c = normalizarCrono(a.crono);
+    if(c.iniciadoEn || c.finEn || c.p3Ms > 0 || c.p4Ms > 0 || c.tramo) a.crono = c;
+    else delete a.crono;
+  } else {
+    delete a.crono;
+  }
   /* La marca `finalizadoEn` sella el instante en que el folio llegó al Paso 5
      (cierre del ciclo). Es la referencia de la purga automática de folios
      vencidos (7 días; ver depuracion.js) y SOLO se pone una vez: retroceder de
@@ -1308,7 +1327,9 @@ function guardable(a){
     && String(p.codigo||"").trim() && String(p.codigo||"").length <= TOPE_CODIGO
     && String(p.desc||"").trim() && String(p.desc||"").length <= TOPE_DESC
     && num(p.fact) > 0
-    && textosPartidaValidos(p));
+    && textosPartidaValidos(p))
+    /* El cronómetro (opcional) debe caber en el esquema que exigen las reglas. */
+    && cronoValido(a.crono);
 }
 
 /* ¿Se puede GUARDAR MIENTRAS SE CAPTURA? Versión laxa de guardable().
@@ -1333,7 +1354,8 @@ function guardableBorrador(a){
     && String(p.real??"").length  <= 12
     && String(p.realPV??"").length <= 12
     && String(p.realBR??"").length <= 12
-    && textosPartidaValidos(p));
+    && textosPartidaValidos(p))
+    && cronoValido(a && a.crono);
 }
 
 async function guardar(){
@@ -1771,6 +1793,15 @@ function render(){
      instante. En el Historial no hay folio en pantalla: `desuscribirFolio()` lo
      corta quien entra al Historial (ver los botones nHist/nueva). */
   if(vista === "nueva" && A && A.id) suscribirFolio(A.id);
+  /* CRONÓMETRO: al pintar la captura se recalcula su estado (abre/cierra tramo
+     según el paso y el avance) y se enciende el refresco visual (cada segundo
+     solo texto, sin guardar). En el Historial se apaga. */
+  if(vista === "nueva" && A){
+    actualizarCrono();
+    arrancarRefrescoCrono();
+  }else{
+    pararRefrescoCrono();
+  }
   /* Se autocompleta el verificador ANTES de pintar: al entrar (o reentrar) al Paso 4
      el campo ya muestra el correo de la sesión, aunque el usuario no escriba nada.
      Solo actúa si está vacío, así no pisa un valor ya guardado. */
@@ -1839,6 +1870,80 @@ function actualizarBarraAvance(){
   return av;
 }
 
+/* ===== CRONÓMETRO DE CONTEO (Fase 2) =====
+   Se aplica a `A.crono` en CADA cambio de captura (tecla, paso, remoto). Las
+   reglas viven en crono.js:aplicarReglasCrono(): inicio en el 1er dato del Paso 3,
+   corrida solo en Paso 3/4, fin definitivo al llegar al 100 %
+   (folioTerminado). `actualizarCrono()` MUTA `A.crono` y NO guarda por sí sola:
+   quien llama decide programar el autoguardado SOLO si el crono cambió de verdad
+   (así el refresco visual cada segundo no dispara escrituras ni auditorías). */
+function actualizarCrono(ahora){
+  if(!A) return false;
+  const t = ahora == null ? Date.now() : ahora;
+  const r = aplicarReglasCrono(A, t, folioTerminado(A));
+  const antes = JSON.stringify(normalizarCrono(A.crono));
+  const despues = JSON.stringify(r.crono);
+  if(despues !== antes){ A.crono = r.crono; }
+  pintarCronoTiempo();
+  return despues !== antes;
+}
+
+/* Texto del tiempo de un paso / total de un folio para pantalla y PDF. Usa el
+   contrato de crono.js: un folio viejo sin crono → "Sin registro". */
+function tiempoPaso(doc, paso){
+  if(!tieneCrono(doc)) return "Sin registro";
+  return formatearMs(msPaso(doc, paso, Date.now()));
+}
+function tiempoTotal(doc){
+  if(!tieneCrono(doc)) return "Sin registro";
+  return formatearMs(msTotal(doc, Date.now()));
+}
+
+/* Pinta los tiempos EN VIVO en la barra del cronómetro (si está en pantalla).
+   Solo actualiza nodos de texto: NUNCA reconstruye #app ni escribe en Firestore.
+   Habla del MISMO criterio que crono.js (Paso 3, Paso 4 y total). */
+function pintarCronoTiempo(){
+  if(!A) return;
+  const ahora = Date.now();
+  const set = (id, texto)=>{ const el = document.getElementById(id); if(el && el.textContent !== texto) el.textContent = texto; };
+  const conRegistro = tieneCrono(A);
+  set("cronoP3", conRegistro ? formatearMs(msPaso(A, 3, ahora)) : "Sin registro");
+  set("cronoP4", conRegistro ? formatearMs(msPaso(A, 4, ahora)) : "Sin registro");
+  set("cronoTotal", conRegistro ? formatearMs(msTotal(A, ahora)) : "Sin registro");
+}
+
+/* Bloque visible del cronómetro en la pantalla de captura (Paso 3 y 4). */
+function bloqueCronoHTML(){
+  const conRegistro = tieneCrono(A);
+  const ahora = Date.now();
+  const t = (id, v)=>`<div class="kpi"><span>${id}</span><strong id="${v[0]}">${esc(v[1])}</strong></div>`;
+  return `<div class="kpis crono" aria-live="off" title="El tiempo corre mientras el folio está abierto en Paso 3 o 4 y se detiene al llegar al 100 %">` +
+    t("Tiempo en Paso 3", ["cronoP3", conRegistro ? formatearMs(msPaso(A, 3, ahora)) : "Sin registro"]) +
+    t("Tiempo en Paso 4", ["cronoP4", conRegistro ? formatearMs(msPaso(A, 4, ahora)) : "Sin registro"]) +
+    t("Tiempo total del folio", ["cronoTotal", conRegistro ? formatearMs(msTotal(A, ahora)) : "Sin registro"]) +
+    `</div>`;
+}
+
+/* Refresco VISUAL del cronómetro: cada segundo se recalcula por MARCA DE TIEMPO
+   REAL (no por contadores) y solo se actualizan los nodos de texto. NO guarda:
+   `actualizarCrono` no llama a programarAutoguardado() ni a guardar(). Así:
+     · apagar la pantalla NO detiene el conteo (Date.now() sigue corriendo),
+     · el refresco no escribe en Firestore ni genera entradas de auditoría,
+     · recargar la página retoma desde A.crono (Firestore/localStorage). */
+let cronoRefresco = null;
+function arrancarRefrescoCrono(){
+  if(cronoRefresco) return;
+  cronoRefresco = setInterval(()=>{
+    if(vista !== "nueva" || !A) return;
+    if(!pasoDeCrono(A.paso)) return;
+    /* Re-evalúa solo el avance visual (no toca datos ni guarda). */
+    pintarCronoTiempo();
+  }, 1000);
+}
+function pararRefrescoCrono(){
+  if(cronoRefresco){ clearInterval(cronoRefresco); cronoRefresco = null; }
+}
+
 function paso(n){
   const filas = f=>partidasSeguras(A).map((p,i)=>f(p,i)).join("");
   /* El aviso de cada campo indica si la app puede rellenarlo sola (fecha, folio del
@@ -1900,6 +2005,7 @@ function paso(n){
   if(n===3) return `<h2>Recepción física</h2><p class="hint">Cuenta lo que realmente llegó, pieza por pieza, y captura la cantidad recibida de cada partida.
     Si una partida <strong>no cuadra</strong> con lo facturado, aparecerá el <strong>motivo de la incidencia</strong>:
     es obligatorio para continuar (si la partida cuadra, el campo ni se muestra).</p>
+    ${bloqueCronoHTML()}
     <div class="tw"><table><caption class="sr">Recepción física por partida</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">Facturada</th><th scope="col" class="n">Recibida</th><th scope="col" class="n">Diferencia</th><th scope="col">Motivo de la incidencia</th></tr>
     ${filas((p,i)=>{
       /* El campo de motivo SOLO se muestra cuando HAY DIFERENCIA (`recib` ya
@@ -1921,6 +2027,7 @@ function paso(n){
   if(n===4) return `<h2>Conteo en anaquel</h2><p class="hint">Lo hace el verificador, por separado de quien recibió la mercancía. Las cantidades esperadas no se muestran para que el conteo sea independiente. Cuenta la existencia de cada código <strong>dividida por ubicación</strong>: las piezas del <strong>Piso de Ventas (PV)</strong> y las de la <strong>Bodega (BR)</strong>; el total se suma solo. El verificador se asigna solo con tu sesión.
     Si quieres, agrega un <strong>comentario por artículo</strong> con el ícono <span class="ico-com" aria-hidden="true">💬</span> (máximo ${TOPE_COMENTARIO} caracteres).</p>
     <div class="grid"><label>Verificador<input value="${esc((usuario&&usuario.email)||A.verificador||"")}" readonly aria-readonly="true" title="Se asigna solo con tu sesión"></label></div>
+    ${bloqueCronoHTML()}
     <div class="tw"><table><caption class="sr">Conteo en anaquel por partida (PV y BR)</caption><tr><th scope="col">Código</th><th scope="col">Descripción</th><th scope="col" class="n">PV · Piso de Ventas</th><th scope="col" class="n">BR · Bodega</th><th scope="col" class="n">Total real</th><th scope="col"><span class="sr">Comentario del artículo</span></th></tr>
     ${filas((p,i)=>{
       const tiene = tieneComentario(p);
@@ -1940,6 +2047,9 @@ function paso(n){
   const r=resumen([A]);
   return `<h2>Hallazgos de la auditoría</h2><p class="hint">Folio ${esc(A.folio)} · ${esc(A.proveedor)} · ${esc(A.email||A.encargado||"")} · ${esc(A.fecha)}</p>
     <div class="kpis">
+      <div class="kpi"><span>Tiempo en Paso 3</span><strong id="cronoP3">${esc(tiempoPaso(A, 3))}</strong></div>
+      <div class="kpi"><span>Tiempo en Paso 4</span><strong id="cronoP4">${esc(tiempoPaso(A, 4))}</strong></div>
+      <div class="kpi"><span>Tiempo total del folio</span><strong id="cronoTotal">${esc(tiempoTotal(A))}</strong></div>
       <div class="kpi"><span>Partidas revisadas</span><strong>${r.part}</strong></div>
       <div class="kpi ${r.hall?"bad":"ok"}"><span>Con hallazgo</span><strong>${r.hall}</strong></div>
       <div class="kpi ${r.falt?"bad":"ok"}"><span>Piezas faltantes en recepción</span><strong>${r.falt}</strong></div>
@@ -2041,6 +2151,11 @@ function avisoSinGuardar(){
    que las reglas rechacen): en ese caso se pierde un aviso, nunca datos.
    En cambio, si dijera que NO hay cambios cuando sí los hay, el aviso de
    "sin guardar" se apagaría solo y el avance se perdería en silencio. */
+function cronoHuella(c){
+  const n = normalizarCrono(c);
+  return [n.iniciadoEn||0, n.finEn||0, n.p3Ms, n.p4Ms, n.tramo ? n.tramo.ancla + ":" + n.tramo.paso : ""].join(",");
+}
+
 function huella(a){
   return [a && a.folio, a && a.fecha, a && a.proveedor, a && a.email,
           a && a.verificador, a && a.paso, a && a.finalizadoEn,
@@ -2051,7 +2166,13 @@ function huella(a){
              escribe y deben disparar el autoguardado como cualquier otro.
              El `pid` entra también: fusionar por partida puede reordenar o anexar
              filas del otro usuario y eso debe contar como un cambio que guardar. */
-          partidasSeguras(a).map(p=>[p&&p.pid,p&&p.codigo,p&&p.desc,p&&p.fact,p&&p.recib,p&&p.realPV,p&&p.realBR,p&&p.real,p&&p.motivo,p&&p.comentario].join("\u0001")).join("\u0002")
+          partidasSeguras(a).map(p=>[p&&p.pid,p&&p.codigo,p&&p.desc,p&&p.fact,p&&p.recib,p&&p.realPV,p&&p.realBR,p&&p.real,p&&p.motivo,p&&p.comentario].join("\u0001")).join("\u0002"),
+          /* CRONÓMETRO (Fase 2): entra en la huella SOLO su estado ALMACENADO
+             (inicio, fin, acumulados cerrados y tramo). NO incluye el tiempo que
+             corre en vivo: así el refresco visual cada segundo NO cambia la
+             huella y NO dispara autoguardado ni entradas de auditoría. Sí cambia
+             cuando de verdad hay que guardar (inicio, fin, cambio/cierre de tramo). */
+          cronoHuella(a && a.crono)
          ].join("\u0000");
 }
 
@@ -2322,6 +2443,7 @@ function pintarCamposFusionados(){
   const s = document.getElementById("sig");
   if(s) s.disabled = !pasos[A.paso-1].ok(A);
   actualizarBarraAvance();
+  pintarCronoTiempo();
   actualizarIndicador();
 }
 
@@ -2371,6 +2493,12 @@ function aplicarRemoto(d){
   A = fusionado;
   A.hist = huella(remoto);
   folioRemoto = d;
+  /* CRONÓMETRO: lo del otro dispositivo (inicio/fin/tramo compartido) ya llegó
+     fusionado en `fusionado.crono` (fusionarPantalla). Se re-aplica la regla local
+     para no dejar un tramo abierto si el folio ya está terminado, y se refresca el
+     texto. Si cambió de verdad, `hayPendienteLocal()` (por huella) hará que el
+     autoguardado lo suba; el refresco solo pinta. */
+  actualizarCrono();
   const hayPend = hayPendienteLocal(A);
   const cambiaAlgo = antesHuella !== huella(remoto) || stepAntes !== remoto.paso;
   /* VISTA PREVIA DEL XML PROTEGIDA: mientras el Paso 1 muestra la extracción
@@ -2793,6 +2921,12 @@ document.addEventListener("input",e=>{
      repintado de #app destruiría el campo que se está escribiendo (foco, teclado
      en móvil) y cerraría el panel del comentario del Paso 4. */
   actualizarBarraAvance();
+  /* CRONÓMETRO: al capturar cada dato se re-evalúa su estado (inicia en el 1er
+     dato del Paso 3, cierra/abre tramo al cambiar de paso). El refresco visual
+     cada segundo NO pasa por aquí ni escribe; la escritura la decide el
+     autoguardado por `huella()`, que incluye el crono SOLO cuando cambia de
+     verdad (inicio/fin/tramo). */
+  actualizarCrono();
   /* Autoguardado: cada tecla/valor dispara (con retardo) la escritura, para que
      cerrar la pestaña nunca pierda lo capturado. */
   programarAutoguardado();
@@ -2868,6 +3002,8 @@ document.addEventListener("change", async e=>{
        aceptando un salto a un paso que ya no existe. */
     if(k >= 1 && k <= ULTIMO && A.paso !== k){
       A.paso = k;
+      /* CRONÓMETRO: el cambio de paso también abre/cierra su tramo. */
+      actualizarCrono();
       /* `guardar()` no lanza: devuelve false cuando el documento todavía no cumple
          el esquema. Aquí NO se revierte el paso: volver a un paso anterior es
          legítimo y el aviso de "sin guardar" ya explica qué falta. Revertirlo era

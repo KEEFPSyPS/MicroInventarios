@@ -165,6 +165,34 @@ service cloud.firestore {
     /* Límites de tamaño y coherencia de identidad.
        Se usa `let` (soportado en rules_version '2', máx. 10 bindings) para no
        repetir request.resource.data en cada línea. */
+    /* ===== CRONÓMETRO DE CONTEO (Fase 2) — validación OPCIONAL =====
+       Esquema replicado de esquema.js:cronoValido() / crono.js. El campo `crono`
+       es OPCIONAL en el documento (los folios anteriores no lo traen) y, si está,
+       se valida por TIPO y RANGO:
+         crono: map con hasOnly(iniciadoEn, finEn, p3Ms, p4Ms, tramo)
+           iniciadoEn / finEn : SELLOS epoch en ms (int>0, o null)
+           p3Ms / p4Ms        : DURACIONES int>=0 con tope de 90 días
+           tramo              : null o map { ancla:int>0 (sello), paso: 3|4 }
+       TOPE_CRONO_MS = 90 días (esquema.js:CRONO_TOPE_MS), solo para DURACIONES.
+       No se limita el número de escrituras: solo el tipo/rango. */
+    function cronoValido() {
+      let c = request.resource.data.crono;
+      return !('crono' in request.resource.data)
+          || (c is map
+              && c.keys().hasOnly(['iniciadoEn', 'finEn', 'p3Ms', 'p4Ms', 'tramo'])
+              && (!('iniciadoEn' in c) || c.iniciadoEn == null
+                  || (c.iniciadoEn is int && c.iniciadoEn > 0))
+              && (!('finEn' in c) || c.finEn == null
+                  || (c.finEn is int && c.finEn > 0))
+              && (!('p3Ms' in c) || (c.p3Ms is int && c.p3Ms >= 0 && c.p3Ms <= 7776000000))
+              && (!('p4Ms' in c) || (c.p4Ms is int && c.p4Ms >= 0 && c.p4Ms <= 7776000000))
+              && (!('tramo' in c) || c.tramo == null
+                  || (c.tramo is map
+                      && c.tramo.keys().hasOnly(['ancla', 'paso'])
+                      && c.tramo.ancla is int && c.tramo.ancla > 0
+                      && c.tramo.paso is int && (c.tramo.paso == 3 || c.tramo.paso == 4))));
+    }
+
     function contenidoValido() {
       let d = request.resource.data;
       return partidasValidas(d.partidas)
@@ -173,6 +201,7 @@ service cloud.firestore {
           && revValida()
           && actualizadoPorValido()
           && actualizadoEnValido()
+          && cronoValido()
           /* `finalizadoEn` (cierre del ciclo, Paso 5) es OPCIONAL y debe ser
              entero y del pasado-presente: lo usan la purga de folios vencidos
              (7 días) y el visor. Nunca puede ser una fecha futura real.

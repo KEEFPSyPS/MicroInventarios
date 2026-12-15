@@ -39,7 +39,10 @@ const ESQUEMA = sinExports("esquema.js");
 const DEPURACION = sinExports("depuracion.js");
 const REPORTE = sinExports("reporte.js");
 const HISTORIAL = sinExports("historial.js");
-const FUSION = fs.readFileSync(path.join(RAIZ, "fusion.js"), "utf8").replace(/^export /gm, "");
+const CRONO = sinExports("crono.js");
+const FUSION = fs.readFileSync(path.join(RAIZ, "fusion.js"), "utf8")
+  .replace(/^export /gm, "")
+  .replace(/^import [^;]+;$/gm, "");
 const BUSQUEDA = fs
   .readFileSync(path.join(RAIZ, "busqueda.js"), "utf8")
   .replace(/^export\s+/gm, "")
@@ -155,7 +158,7 @@ function montar({ borrador = null, servidor = null, respuestas = [true] } = {}) 
     ].join("\n"),
     sandbox
   );
-  vm.runInContext(ESQUEMA + "\n" + DEPURACION + "\n" + REPORTE + "\n" + HISTORIAL + "\n" + FUSION + "\n" + BUSQUEDA + "\n" + STUBS, sandbox);
+  vm.runInContext(ESQUEMA + "\n" + DEPURACION + "\n" + REPORTE + "\n" + HISTORIAL + "\n" + CRONO + "\n" + FUSION + "\n" + BUSQUEDA + "\n" + STUBS, sandbox);
   vm.runInContext(APP, sandbox, { filename: "app.js" });
 
   vm.runInContext(

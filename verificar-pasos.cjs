@@ -19,7 +19,7 @@
  *
  * El código de la app vive en app.js (módulo ES); aquí se importa tal cual, se
  * quitan sus `import` y se sustituyen por stubs (Firebase y la config del test). */
-const { test, beforeEach } = require("node:test");
+const { test, beforeEach, after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const vm = require("vm");
@@ -33,9 +33,15 @@ let code = fs.readFileSync("app.js", "utf8");
    quedar en otra línea, así que se quitan con [^;]+ sin exigir fin de línea. */
 const imports = [...code.matchAll(/^import [^;]+;$/gms)].map(m => m[0]);
 imports.forEach(s => { code = code.replace(s, ""); });
-/* fusion.js se inyecta tal cual (módulo ES sin imports): se le quita la palabra
-   `export` para que declare las funciones en el mismo contexto vm que app.js. */
-const fusionJS = fs.readFileSync("fusion.js", "utf8").replace(/^export /gm, "");
+/* fusion.js se inyecta tal cual: se le quitan `export` e `import` (ahora importa
+   fusionarCrono de crono.js, que se inyecta ANTES en el mismo ámbito) para que
+   declare sus funciones en el mismo contexto vm que app.js. */
+const fusionJS = fs.readFileSync("fusion.js", "utf8")
+  .replace(/^export /gm, "")
+  .replace(/^import [^;]+;$/gm, "");
+/* crono.js (cronómetro de conteo, módulo puro): se inyecta antes de fusion.js y
+   de app.js, que ambos lo usan. */
+const cronoJS = fs.readFileSync("crono.js", "utf8").replace(/^export /gm, "");
 /* Los módulos puros que app.js importa (contrato de esquema, purga, reporte e
    historial) se inyectan igual: sin imports ni `export`, sus funciones quedan en
    el mismo contexto vm que la app. Se quitan también los `import` (historial.js y
@@ -53,7 +59,7 @@ const reporteJS = sinExports("reporte.js");
 const historialJS = sinExports("historial.js");
 /* fusion.js REAL (no un stub): el test de flujo debe ejercitar la MISMA política
    de fusión que usa la app en producción, además de las funciones de app.js. */
-code = esquemaJS + "\n" + depuracionJS + "\n" + reporteJS + "\n" + historialJS + "\n" + fusionJS + "\n" +
+code = esquemaJS + "\n" + depuracionJS + "\n" + reporteJS + "\n" + historialJS + "\n" + cronoJS + "\n" + fusionJS + "\n" +
   "const initializeApp=()=>({}),getFirestore=()=>({}),collection=()=>({})," +
   "setDoc=()=>Promise.resolve(),getDocs=()=>Promise.resolve({docs:[]}),deleteDoc=()=>Promise.resolve()," +
   /* runTransaction: la app guarda con transacción (ver store.save() en app.js).
@@ -236,6 +242,7 @@ vm.runInContext([
   "  pintarCamposFusionados: () => pintarCamposFusionados(), refrescarEnfocado: () => refrescarEnfocado(),",
   "  aplicarRemoto: (d) => aplicarRemoto(d), hayPendienteLocal: (a) => hayPendienteLocal(a),",
   "  vigilarHistorial, cortarHistorial, idDispositivo, leerFactura,",
+  "  actualizarCrono, tiempoPaso, tiempoTotal, bloqueCronoHTML, pintarCronoTiempo, textoCrono,",
   "  textoIndicador, texto: () => nodo('app').innerHTML, estado: () => ({vista, msg}), cloud,",
   "  avisoRemoto, desuscribirFolio, suscribirFolio, marcaSello,",
   "  problemaDePermiso, motivoPermiso, msgNoGuardado, AVISO_PERMISO, AVISO_RED, firebaseError,",
@@ -282,6 +289,17 @@ beforeEach(() => {
       "   if(autoguardadoMsg===AVISO_FOLIO_BORRADO) autoguardadoMsg=''; }",
       sandbox);
   } catch (e) { /* aún sin dominio cargado */ }
+  /* El refresco visual del cronómetro abre un setInterval: en Node (sandbox vm)
+     mantendría vivo el proceso entre pruebas. Se apaga en cada aislamiento. */
+  /* (si aun no hay dominio, no hay nada que parar) */
+  vm.runInContext("if(typeof pararRefrescoCrono === 'function') pararRefrescoCrono();", sandbox);
+});
+
+/* Al terminar TODO el archivo se apaga el refresco visual del cronómetro: su
+   setInterval (del reino de Node, porque el sandbox usa el setInterval real)
+   impediría que el proceso de pruebas terminara. */
+after(() => {
+  vm.runInContext("if(typeof pararRefrescoCrono === 'function') pararRefrescoCrono();", sandbox);
 });
 
 test("arranque y modelo de pasos (PV/BR, sin SICAR)", async () => {
@@ -519,10 +537,13 @@ const correrPDF = (docs, titulo) => {
       setDrawColor() {}, line() {},
       addPage() { spy.addPage++; spy.paginas++; api.lastAutoTable = { finalY: 100 }; },
       setPage() {}, getNumberOfPages: () => spy.paginas,
-      text: t => { spy.textos.push(String(t)); },
+      text: t => { spy.textos.push(String(t)); (spy.orden = spy.orden || []).push({ tipo: "texto", valor: String(t) }); },
       /* Cada fila avanza el cursor ~20pt: así un folio con muchas partidas empuja
          el `y` más allá del alto de página y se ejercita el salto de página. */
       autoTable: o => { spy.tablas.push({ head: o.head[0], filas: o.body.length, resalta: o.didParseCell, body: o.body });
+        /* Se registra el ORDEN global de los eventos de dibujo (texto vs tabla) para
+           poder comprobar que el tiempo va ARRIBA de la tabla de artículos. */
+        (spy.orden = spy.orden || []).push({ tipo: "tabla", startY: o.startY });
         api.lastAutoTable = { finalY: (o.startY || 100) + o.body.length * 20 }; },
       save: n => { spy.guardado = n; }
     };
@@ -1447,12 +1468,14 @@ test("la escucha en vivo adopta el cambio ajeno solo si no hay captura en curso"
     "  usuario = { uid:'u-ana', email:'ana@ejemplo.mx', emailVerified:true };" +
     "  const D_ANA = idDispositivo();" +
     "  const D_BETO = 'dsp_otro_dispositivo_1234';" +
+    "  const CRONO_ANA = { iniciadoEn: 1000, finEn: null, p3Ms: 0, p4Ms: 0, tramo: { ancla: 1000, paso: 3 } };" +
     "  A = normalizar({ id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx', fecha:'2026-06-10'," +
     "    proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:3, creado:1," +
+    "    crono: JSON.parse(JSON.stringify(CRONO_ANA))," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'8', realPV:'4', realBR:'4', real:'8' } ] });" +
     "  A._fb = 'descargado-del-servidor';" +
-    "  A._base = JSON.parse(JSON.stringify(A));" +
     "  A.dispositivoId = D_ANA;" +
+    "  A._base = JSON.parse(JSON.stringify(A));" +
     "  vista = 'nueva'; msg = '';" +
     "  A.hist = huella(A);" +
     "  suscribirFolio('A-LIVE');" +
@@ -1462,6 +1485,7 @@ test("la escucha en vivo adopta el cambio ajeno solo si no hay captura en curso"
     "  const eco = { id:'A-LIVE', uid:'u-ana', email:'ana@ejemplo.mx', fecha:'2026-06-10'," +
     "    proveedor:'ACME', folio:'A-LIVE', verificador:'Ana', paso:3, creado:1, dispositivoId: D_ANA," +
     "    actualizadoPor:'ana@ejemplo.mx', actualizadoEn: 'w'," +
+    "    crono: JSON.parse(JSON.stringify(CRONO_ANA))," +
     "    partidas:[ { pid:'p1', codigo:'A1', desc:'Uno', fact:'10', recib:'8', realPV:'4', realBR:'4', real:'8' } ] };" +
     "  out.ecoAvisoPrevio = avisoRemoto();" +
     "  out.ecoEditadoPorPrevio = editadoPor;" +
@@ -2576,3 +2600,164 @@ test("FASE 1 · Historial en vivo: onSnapshot actualiza enCaptura/terminadas SIN
   ok(r.textoTrasSnapshot === "Pieza", "el texto del buscador se conserva tras el cambio en vivo: '" + r.textoTrasSnapshot + "'");
   ok(!/En captura/.test(r.cuerpoDespues), "el cuerpo repintado ya no lo muestra como En captura (enCaptura/terminadas recalculados con la lista nueva)");
 });
+
+/* ============ FASE 2 · Cronómetro de conteo (app.js + crono.js + reporte.js) ============
+   Verifica, con la app REAL en el vm:
+     · inicio automático al 1er dato del Paso 3 y fin al llegar al 100 % (Paso 5),
+     · pausa/reanudación entre Paso 3 y Paso 4 (acumulados por paso y total = p3+p4),
+     · el refresco visual NO dispara guardados ni entradas de auditoría,
+     · persistencia tras recargar (crono guardado en Firestore y recuperado al abrir),
+     · Paso 5 muestra los tres tiempos; un folio anterior muestra "Sin registro",
+     · el PDF imprime el tiempo ARRIBA de la tabla de artículos. */
+
+test("FASE 2 · cronómetro: inicia al 1er dato del Paso 3 y se detiene al llegar al 100 %", conA(async () => {
+  const r = JSON.parse(await vm.runInContext(`(function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'nueva'; msg = '';
+    /* Folio en Paso 3 SIN dato todavía: el cronómetro no ha arrancado. */
+    A = normalizar({ id:'A-CRO', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+      proveedor:'ACME', folio:'CRO-1', verificador:'Ana', paso:3, creado:1,
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'', realPV:'', realBR:'', real:'' } ] });
+    const antes = actualizarCrono(5000);
+    const sinInicio = JSON.parse(JSON.stringify(A.crono || null));
+    /* Primer dato del Paso 3: recib -> inicia el cronómetro con ancla 5000. */
+    A.partidas[0].recib = '8'; A.partidas[0].motivo = 'faltaron 2';
+    const inicio = actualizarCrono(5000);
+    const trasInicio = JSON.parse(JSON.stringify(A.crono));
+    /* Pasa a Paso 4 a los 65 s: cierra el tramo de Paso 3 (60 s) y abre el de Paso 4. */
+    A.paso = 4; A.partidas[0].realPV = '4'; A.partidas[0].realBR = '4'; A.partidas[0].real = '8';
+    const aP4 = actualizarCrono(65000);
+    const trasP4 = JSON.parse(JSON.stringify(A.crono));
+    /* Llega al 100 % (terminado: Paso 5 + todo completo) a los 125 s: fin definitivo. */
+    A.paso = 5;
+    const fin = actualizarCrono(125000);
+    const trasFin = JSON.parse(JSON.stringify(A.crono));
+    /* Tras el fin, retroceder de paso NO reinicia el cronómetro. */
+    A.paso = 4;
+    const retro = actualizarCrono(300000);
+    return JSON.stringify({ antes, sinInicio, inicio, trasInicio, aP4, trasP4, fin, trasFin, retro,
+      trasRetro: JSON.parse(JSON.stringify(A.crono)), terminado: folioTerminado(A) });
+  })()`, sandbox));
+  ok(r.antes === false && r.sinInicio === null, "sin dato del Paso 3 el cronómetro NO arranca todavía");
+  ok(r.inicio === true && r.trasInicio.iniciadoEn === 5000 && r.trasInicio.tramo && r.trasInicio.tramo.paso === 3,
+     "el 1er dato del Paso 3 inicia el cronómetro y abre el tramo de Paso 3: " + JSON.stringify(r.trasInicio));
+  ok(r.aP4 === true && r.trasP4.p3Ms === 60000 && r.trasP4.tramo && r.trasP4.tramo.paso === 4,
+     "al pasar a Paso 4 se acumulan 60 s en Paso 3 y corre el tramo de Paso 4: " + JSON.stringify(r.trasP4));
+  ok(r.fin === true && r.trasFin.finEn === 125000 && r.trasFin.tramo === null,
+     "al llegar al 100 % se fija el fin definitivo y se cierra el tramo: " + JSON.stringify(r.trasFin));
+  ok(r.trasFin.p4Ms === 60000, "el Paso 4 acumula 60 s (65 s → 125 s): " + r.trasFin.p4Ms);
+  ok(r.retro === false && r.trasRetro.finEn === 125000 && r.trasRetro.tramo === null,
+     "retroceder de paso tras terminar NO reabre el cronómetro (fin definitivo)");
+}));
+
+test("FASE 2 · el refresco visual del cronómetro NO guarda ni dispara autoguardado", conA(async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'nueva'; msg = '';
+    A = normalizar({ id:'A-CRO2', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+      proveedor:'ACME', folio:'CRO-2', verificador:'Ana', paso:3, creado:1,
+      crono:{ iniciadoEn: 1000, finEn: null, p3Ms: 0, p4Ms: 0, tramo:{ ancla: 1000, paso: 3 } },
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', realPV:'', realBR:'', real:'' } ] });
+    A.hist = huella(A);
+    const autosAntes = globalThis.__autos || 0;
+    const capturadoAntes = !!globalThis.__capturado;
+    /* El refresco visual se simula: pintarCronoTiempo() con el reloj adelantado (no
+       modifica A.crono ni la huella). Se restaura Date.now al terminar. */
+    const realNow = Date.now;
+    let t = 1000;
+    Date.now = ()=> (t += 1000);
+    try { for (let i = 0; i < 5; i++) pintarCronoTiempo(); } finally { Date.now = realNow; }
+    const hayPend = huella(A) !== A.hist;
+    /* La huella incluye el crono ALMACENADO: el paso del tiempo NO la cambia. */
+    const tramoIgual = JSON.stringify(A.crono.tramo) === JSON.stringify({ ancla: 1000, paso: 3 });
+    /* Tampoco se programó un autoguardado (no hay timer pendiente por el refresco). */
+    const timerPendiente = !!autoguardadoTimer;
+    /* Y un guardado explícito tras el refresco no se dispara por huella. */
+    const autosDespues = globalThis.__autos || 0;
+    return JSON.stringify({ autosAntes, autosDespues, hayPend, tramoIgual, timerPendiente,
+      capturadoAntes, capturadoDespues: !!globalThis.__capturado });
+  })()`, sandbox));
+  ok(r.tramoIgual === true, "el refresco visual no toca el tramo almacenado del cronómetro");
+  ok(r.hayPend === false, "el paso del tiempo NO cambia la huella (no hay cambios que guardar)");
+  ok(r.timerPendiente === false, "el refresco no programa autoguardado");
+  ok(r.autosAntes === r.autosDespues, "el refresco no dispara escrituras");
+  ok(r.capturadoAntes === r.capturadoDespues, "no se escribió nada en Firestore por el refresco");
+}));
+
+test("FASE 2 · persistencia tras recargar: el cronómetro guardado se retoma al reabrir el folio", conA(async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'nueva'; msg = '';
+    /* Es lo que habría quedado en Firestore: crono con p3Ms acumulado y tramo de Paso 4. */
+    const guardado = { id:'A-CRO3', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+      proveedor:'ACME', folio:'CRO-3', verificador:'Ana', paso:4, creado:1,
+      crono:{ iniciadoEn: 1000, finEn: null, p3Ms: 60000, p4Ms: 0, tramo:{ ancla: 65000, paso: 4 } },
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'faltan 2', realPV:'4', realBR:'', real:'4' } ] };
+    /* Se "recarga": se abre el folio desde el documento del servidor (elegirAbierto). */
+    elegirAbierto(guardado);
+    const trasReabrir = JSON.parse(JSON.stringify(A.crono));
+    /* El tiempo no se reinicia: el tramo sigue con su ancla y el Paso 3 conserva sus 60 s. */
+    const p3 = msPaso(A, 3, 65000 + 5000);
+    const p4 = msPaso(A, 4, 65000 + 5000);
+    const total = msTotal(A, 65000 + 5000);
+    /* El texto de pantalla usa el reloj real: se comprueba el FORMATO (m:ss) y que
+       un folio anterior sin crono muestre "Sin registro". */
+    const texto = tiempoTotal(A);
+    const viejo = JSON.parse(JSON.stringify(guardado)); delete viejo.crono;
+    const textoViejo = tiempoTotal(viejo);
+    return JSON.stringify({ trasReabrir, p3, p4, total, texto, textoViejo,
+      iniciadoEn: A.crono && A.crono.iniciadoEn, ancla: A.crono && A.crono.tramo && A.crono.tramo.ancla });
+  })()`, sandbox));
+  ok(r.iniciadoEn === 1000, "el inicio se conserva tras recargar: " + r.iniciadoEn);
+  ok(r.ancla === 65000, "el tramo activo se retoma con su ancla (no se reinicia): " + r.ancla);
+  ok(r.p3 === 60000, "Paso 3 conserva sus 60 s acumulados: " + r.p3);
+  ok(r.p4 === 5000, "Paso 4 sigue corriendo desde el ancla: " + r.p4);
+  ok(r.total === 65000, "total = p3 + p4 = 65 s: " + r.total);
+  ok(/^\d+:\d{2}$|^\d+:\d{2}:\d{2}$/.test(r.texto), "el texto formateado del total es legible: " + r.texto);
+  ok(r.textoViejo === "Sin registro", "un folio anterior SIN crono muestra 'Sin registro': " + r.textoViejo);
+}));
+
+test("FASE 2 · Paso 5 muestra Paso 3, Paso 4 y total; un folio viejo muestra 'Sin registro'", conA(async () => {
+  const r = JSON.parse(await vm.runInContext(`(function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'nueva'; msg = '';
+    /* Folio terminado (Paso 5) CON cronómetro: p3 = 60 s, p4 = 60 s, total 2:00. */
+    A = normalizar({ id:'A-CRO5', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+      proveedor:'ACME', folio:'CRO-5', verificador:'Ana', paso:5, creado:1,
+      crono:{ iniciadoEn: 1000, finEn: 125000, p3Ms: 60000, p4Ms: 60000, tramo: null },
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'faltan 2', realPV:'4', realBR:'4', real:'8' } ] });
+    const htmlCon = paso(5);
+    /* Folio viejo (sin crono): los tres KPIs muestran "Sin registro". */
+    A = normalizar({ id:'A-CRO6', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+      proveedor:'ACME', folio:'CRO-6', verificador:'Ana', paso:5, creado:1,
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'10', realPV:'5', realBR:'5', real:'10' } ] });
+    const htmlViejo = paso(5);
+    return JSON.stringify({ htmlCon, htmlViejo });
+  })()`, sandbox));
+  ok(/Tiempo en Paso 3/.test(r.htmlCon) && /Tiempo en Paso 4/.test(r.htmlCon) && /Tiempo total del folio/.test(r.htmlCon),
+     "el Paso 5 pinta los tres tiempos del cronómetro (Paso 3, Paso 4, total)");
+  ok(/id="cronoP3"[^>]*>1:00</.test(r.htmlCon) && /id="cronoP4"[^>]*>1:00</.test(r.htmlCon) && /id="cronoTotal"[^>]*>2:00</.test(r.htmlCon),
+     "los valores del cronómetro en el Paso 5 son 1:00 / 1:00 / 2:00 (total = p3 + p4)");
+  ok((r.htmlViejo.match(/Sin registro/g) || []).length === 3,
+     "un folio anterior sin cronómetro muestra 'Sin registro' en los tres tiempos");
+}));
+
+test("FASE 2 · el PDF imprime el tiempo ARRIBA de la tabla de artículos (y 'Sin registro' en folios viejos)", () => {
+  const conCrono = { id:'P-C1', folio:'P-C1', proveedor:'ACME', fecha:'2026-10-23', email:'a@b.c', verificador:'Ana',
+    paso:5, creado:1, crono:{ iniciadoEn: 1000, finEn: 125000, p3Ms: 60000, p4Ms: 60000, tramo: null },
+    partidas:[{ pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'x', realPV:'4', realBR:'4', real:'8' }] };
+  const viejo = { id:'P-C2', folio:'P-C2', proveedor:'ACME', fecha:'2026-10-23', email:'a@b.c', verificador:'Ana',
+    paso:5, creado:1,
+    partidas:[{ pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'10', realPV:'5', realBR:'5', real:'10' }] };
+  const pdfCon = correrPDF([Object.assign({}, conCrono)], "Prueba");
+  const pdfViejo = correrPDF([Object.assign({}, viejo)], "Prueba viejo");
+  /* Los textos del spy son secuenciales: el de tiempo debe salir ANTES del primer
+     encabezado de la tabla ("Código") para estar ARRIBA de la tabla de artículos. */
+  const orden = pdfCon.orden || [];
+  const idxTiempo = orden.findIndex(o => o.tipo === "texto" && /Tiempo: Paso 3 1:00 · Paso 4 1:00 · Total 2:00/.test(o.valor));
+  const idxTabla = orden.findIndex(o => o.tipo === "tabla");
+  ok(idxTiempo >= 0, "el PDF incluye la línea de tiempo del folio: " + JSON.stringify(pdfCon.textos.filter(t=>/Tiempo/.test(t))));
+  ok(idxTabla > idxTiempo, "la línea de tiempo va ARRIBA de la tabla de artículos (tiempo en " + idxTiempo + ", tabla en " + idxTabla + ")");
+  ok(pdfViejo.textos.some(t => /Tiempo: Sin registro/.test(t)), "un folio anterior sin crono imprime 'Tiempo: Sin registro'");
+});
+
