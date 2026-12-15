@@ -26,7 +26,7 @@ import {MAX_PARTIDAS,TOPES,ULTIMO_PASO,textoLimitado,textosPartidaValidos,motivo
         pasoCompleto,folioTerminado,avanceFolio,barraAvanceHTML,textoAvance,cronoValido} from "./esquema.js";
 /* Cronómetro de conteo (Fase 2): módulo puro con la política de tramos. Ver crono.js. */
 import {normalizarCrono,aplicarReglasCrono,tieneCrono,formatearMs,msPaso,msTotal,
-        pasoDeCrono} from "./crono.js";
+        pasoDeCrono,cerrarTramo} from "./crono.js";
 /* Purga automática de folios vencidos (7 días tras finalizar). Ver depuracion.js.
    `separarVencidos` se usa para purgar SIN lecturas extra cuando el Historial ya
    trajo la lista (una sola lectura de Firestore sirve para las dos cosas). */
@@ -385,6 +385,8 @@ async function borrarVencidos(lista, ahora){
    Solo aplica a la vista de captura: en el Historial basta con refrescar la tabla. */
 function soltarFolioPurgado(id){
   if(!id || vista !== "nueva" || !A || A.id !== id) return false;
+  /* El folio elimidado ya no debe seguir contando: se cierra su tramo activo. */
+  pausarCronoAlSalir();
   desuscribirFolio();
   A = blank();
   msg = "El folio que tenías abierto cumplió su semana de retención y se eliminó automáticamente. Se abrió uno nuevo.";
@@ -1888,6 +1890,36 @@ function actualizarCrono(ahora){
   return despues !== antes;
 }
 
+/* PAUSA AL SALIR DEL FOLIO (Fase 2, punto 3).
+   Regla: apagar la pantalla (`visibilitychange`) NO detiene el cronómetro —el
+   tiempo sigue corriendo por marcas de tiempo reales—, pero SALIR DEL FOLIO (ir
+   al Historial, empezar/cambiar a otro folio, o cerrar la pestaña en `pagehide`)
+   SÍ debe cerrar el tramo activo para que un folio suspendido no siga acumulando
+   horas mientras está cerrado.
+   Cierra el tramo con `cerrarTramo()` (suma el delta al paso activo y deja
+   `tramo: null`), SIN tocar `finEn` (el fin definitivo es solo al llegar al
+   100 %), y respalda en local. Opciones:
+     · `{ guardar: true }` → además persiste el acumulado de inmediato (para las
+       salidas que no llaman a guardar() por sí mismas: Historial, "nuevo", lote).
+     Las salidas que YA llaman a `guardar()` después (cambiar de folio) usan
+     `{ guardar: false }` para que el acumulado viaje en ese mismo guardado.
+   Devuelve true si cerró un tramo. */
+function pausarCronoAlSalir(opciones){
+  if(vista !== "nueva") return false;             /* solo hay cronómetro de un folio ABIERTO en captura */
+  if(!A || !A.crono || !A.crono.tramo) return false;
+  const ahora = Date.now();
+  const cerrado = cerrarTramo(A.crono, ahora);
+  A.crono = cerrado;
+  pintarCronoTiempo();
+  respaldoLocal();
+  if(opciones && opciones.guardar === true && (!cloud || usuario) && hayAvance(A) && (guardable(A) || guardableBorrador(A))){
+    /* Dispara sin await (el llamador puede estar en `pagehide`). Si falla, el
+       respaldo local ya conserva el acumulado. */
+    try{ guardar(); }catch(err){ /* ver arriba */ }
+  }
+  return true;
+}
+
 /* Texto del tiempo de un paso / total de un folio para pantalla y PDF. Usa el
    contrato de crono.js: un folio viejo sin crono → "Sin registro". */
 function tiempoPaso(doc, paso){
@@ -3040,6 +3072,9 @@ document.addEventListener("change", async e=>{
          textual del lote (el detalle ya se anunció en #facturaMsg, aria-live). */
       t.value = "";
       msg = resumen ? resumen.resumenTexto : "No se pudo procesar el lote de XML.";
+      /* CRONÓMETRO (Fase 2, punto 3): al salir hacia el Historial se pausa el crono
+         del folio que hubiera abierto en captura y se persiste el acumulado. */
+      pausarCronoAlSalir({ guardar: true });
       desuscribirFolio();
       vista = "hist";
       await renderHist();
@@ -3152,21 +3187,35 @@ document.addEventListener("click",async e=>{
       const r = await otroFolio();
       if(r === "cancelar") return renderHist();
       if(r === "retomar" || r === "guardarPendiente"){
+        /* CRONÓMETRO (Fase 2, punto 3): al cambiar de folio se pausa el crono del
+           folio que sale. `pausarCronoAlSalir()` cierra el tramo ANTES del guardado
+           para que el acumulado viaje en ese mismo guardado. */
+        pausarCronoAlSalir();
         if(r === "guardarPendiente" && !await guardar()){ msg = msgNoGuardado(); return renderHist(); }
         const l = (window._list||[]).find(x=>x.id===window._folioPendiente) || null;
         if(!l){ msg = "Ese folio ya no está disponible."; return renderHist(); }
         return elegirAbierto(l);
       }
       if(r === "nuevo" || r === false){
+        pausarCronoAlSalir();
         if(hayAvance(A) && !await guardar()){ msg = msgNoGuardado(); return renderHist(); }
         A = blank(); msg = ""; vista = "nueva"; return render();
       }
       /* Guardar y empezar otro: el folio en pantalla se guarda y se abre uno nuevo. */
+      pausarCronoAlSalir();
       if(!await guardar()){ msg = msgNoGuardado(); return renderHist(); }
       desuscribirFolio();
       A = blank(); msg = "Folio guardado en el historial. Captura el siguiente."; vista = "nueva"; return render();
     }
-    if(b.id==="nHist"){desuscribirFolio();vista="hist";return render();}
+    if(b.id==="nHist"){
+      /* CRONÓMETRO (Fase 2, punto 3): salir del folio hacia el Historial PAUSA el
+         cronómetro (cierra el tramo activo y guarda el acumulado) para que el folio
+         suspendido no siga sumando horas mientras está cerrado. */
+      pausarCronoAlSalir({ guardar: true });
+      desuscribirFolio();
+      vista="hist";
+      return render();
+    }
     /* Navegación entre pasos: LIBRE en los dos sentidos. Se guarda el paso elegido
        al momento (irAPaso), así que volver del Paso 5 a uno anterior queda en
        Firestore y no lo revierte ningún eco ni ningún autoguardado posterior. */
@@ -3220,6 +3269,13 @@ document.addEventListener("click",async e=>{
       }
       const anterior = A.paso;
       A.paso=Math.min(ULTIMO,A.paso+1);
+      /* CRONÓMETRO (Fase 2): el cambio de paso cierra el tramo del paso anterior
+         (acumula p3Ms/p4Ms) y abre el del nuevo paso —o sella `finEn` si este
+         avance es el que llega al 100 % (Paso 5)—. Se hace ANTES de guardar para
+         que ese cierre y el fin viajen EN EL MISMO guardado a Firestore (si se
+         hiciera después, el servicio de Firestore guardaría el tramo todavía
+         abierto y el tiempo del paso anterior no quedaría persistido). */
+      actualizarCrono();
       /* Al avanzar de paso se intenta persistir el avance; si el documento aún no
          cumple el esquema (p. ej. paso 1 sin partidas capturadas) no es un error,
          solo significa que todavía no hay nada que guardar.
@@ -3237,7 +3293,7 @@ document.addEventListener("click",async e=>{
             : "Avance sin guardar todavía: completa fecha, proveedor y folio.");
       return render();
     }
-    if(b.id==="nuevo"){ cerrarComentario(); A=blank();msg="";return render();}
+    if(b.id==="nuevo"){ cerrarComentario(); pausarCronoAlSalir({ guardar: true }); A=blank();msg="";return render();}
     /* Empezar otro folio sin perder el que está en pantalla. Los tres caminos
        comparten el mismo guardado: el borrador se persiste con su propio id, así
        que se pueden llevar varios folios a la vez. */
@@ -3245,9 +3301,12 @@ document.addEventListener("click",async e=>{
       const r = await otroFolio();
       /* Sin avance que guardar y sin pendientes: no hay nada que decidir y se
          responde con la misma acción del botón anterior ("Nueva auditoría"). */
-      if(r === false){ cerrarComentario(); A=blank(); return render(); }
+      if(r === false){ cerrarComentario(); pausarCronoAlSalir(); A=blank(); return render(); }
       if(r === "cancelar") return;
       if(r === "nuevo"){
+        /* CRONÓMETRO (Fase 2, punto 3): al empezar otro folio se pausa el crono
+           del folio que sale (cierra su tramo y guarda el acumulado). */
+        pausarCronoAlSalir();
         if(hayAvance(A)){ const ok = await guardar(); if(!ok) return; }
         desuscribirFolio();
         cerrarComentario();
@@ -3259,6 +3318,7 @@ document.addEventListener("click",async e=>{
         /* El folio actual sigue en pantalla y SIN guardar: no se pisa en silencio.
            Si el guardado no procede (documento que las reglas rechazarían), se
            pregunta antes de perder el avance. */
+        pausarCronoAlSalir();
         if(hayAvance(A)){
           const ok = await guardar();
           if(!ok && !confirm("El folio en pantalla no se puede guardar todavía (revisa fecha, proveedor y folio).\n\nSi abres el folio pendiente, este avance se perderá.\n¿Continuar de todos modos?")) return;
@@ -3279,6 +3339,7 @@ document.addEventListener("click",async e=>{
          casos el folio en pantalla se guarda; en el segundo, además se abre el
          pendiente. Si el guardado no procede se avisa, en lugar de abrir un folio
          en blanco como si el anterior estuviera a salvo. */
+      pausarCronoAlSalir();
       const ok = await guardar();
       if(!ok){
         msg = msgNoGuardado();
@@ -3336,7 +3397,14 @@ document.addEventListener("click",async e=>{
         msg = "No se abrió nada. El folio en pantalla sigue tal como lo tenías; si quieres conservarlo, pulsa Guardar y continuar.";
         return render();
       }
-      if(enPantalla) await guardar();
+      if(enPantalla){
+        /* CRONÓMETRO (Fase 2, punto 3): al cambiar de folio se pausa el crono del
+           folio que sale (cierra su tramo) antes de guardar. */
+        pausarCronoAlSalir();
+        await guardar();
+      }else{
+        pausarCronoAlSalir();
+      }
       return elegirAbierto(encontrado);
     }
     if(b.dataset.pdf){
@@ -3378,8 +3446,14 @@ document.addEventListener("click",async e=>{
    donde vienen la mayoría de los "cierres sin querer". En el respaldo local se
    escribe de forma SÍNCRONA (nunca se pierde); en Firestore se dispara la escritura
    sin esperarla, que es lo mejor que permite el navegador al cerrar. */
-function guardarAlSalir(){
+function guardarAlSalir(opciones){
   if(vista !== "nueva") return;
+  /* CRONÓMETRO (Fase 2, punto 3): SALIR de la página (`pagehide`) SÍ pausa el
+     cronómetro (cierra el tramo activo y lo persiste): la pestaña se cerró y el
+     folio no debe seguir acumulando tiempo mientras está cerrado. Apagar la
+     pantalla (`visibilitychange`) NO pausa: el folio sigue ABIERTO y el tiempo
+     debe seguir corriendo (se calcula por marcas de tiempo reales). */
+  if(opciones && opciones.pausarCrono === true) pausarCronoAlSalir();
   respaldoLocal();
   if(autoguardadoTimer) { clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
   if(hayAvance(A) && huella(A) !== A.hist && (guardable(A) || guardableBorrador(A)) && (!cloud || usuario)){
@@ -3388,7 +3462,7 @@ function guardarAlSalir(){
   }
 }
 document.addEventListener("visibilitychange", ()=>{ if(document.visibilityState === "hidden") guardarAlSalir(); });
-window.addEventListener("pagehide", guardarAlSalir);
+window.addEventListener("pagehide", ()=>guardarAlSalir({ pausarCrono: true }));
 /* Respaldo extra en escritorio cuando se cierra la ventana: NO se usa preventDefault
    (no se quiere bloquear el cierre), solo se aprovecha para guardar el respaldo local. */
 window.addEventListener("beforeunload", ()=>{ if(vista === "nueva") respaldoLocal(); });

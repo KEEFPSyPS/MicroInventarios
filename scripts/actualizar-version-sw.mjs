@@ -49,6 +49,7 @@ const ARCHIVOS = [
   "depuracion.js",
   "reporte.js",
   "historial.js",
+  "crono.js",
   "manifest.webmanifest",
   "firebase-config.js"
 ];

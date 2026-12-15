@@ -243,6 +243,7 @@ vm.runInContext([
   "  aplicarRemoto: (d) => aplicarRemoto(d), hayPendienteLocal: (a) => hayPendienteLocal(a),",
   "  vigilarHistorial, cortarHistorial, idDispositivo, leerFactura,",
   "  actualizarCrono, tiempoPaso, tiempoTotal, bloqueCronoHTML, pintarCronoTiempo, textoCrono,",
+  "  pausarCronoAlSalir: (o) => pausarCronoAlSalir(o), guardarAlSalir: (o) => guardarAlSalir(o), cerrarTramo,",
   "  textoIndicador, texto: () => nodo('app').innerHTML, estado: () => ({vista, msg}), cloud,",
   "  avisoRemoto, desuscribirFolio, suscribirFolio, marcaSello,",
   "  problemaDePermiso, motivoPermiso, msgNoGuardado, AVISO_PERMISO, AVISO_RED, firebaseError,",
@@ -2759,5 +2760,107 @@ test("FASE 2 · el PDF imprime el tiempo ARRIBA de la tabla de artículos (y 'Si
   ok(idxTiempo >= 0, "el PDF incluye la línea de tiempo del folio: " + JSON.stringify(pdfCon.textos.filter(t=>/Tiempo/.test(t))));
   ok(idxTabla > idxTiempo, "la línea de tiempo va ARRIBA de la tabla de artículos (tiempo en " + idxTiempo + ", tabla en " + idxTabla + ")");
   ok(pdfViejo.textos.some(t => /Tiempo: Sin registro/.test(t)), "un folio anterior sin crono imprime 'Tiempo: Sin registro'");
+});
+
+/* ============ FASE 2 (correcciones): cronómetro antes de guardar y al salir del folio ============ */
+
+test("FASE 2 · pulsar `sig` de Paso 4→5: guardar() recibe crono.finEn sellado y tramo: null", async () => {
+  /* No se usa conA(): la IIFE async se suspende en el clic y conA restauraría `A`
+     a mitad de la prueba. La IIFE guarda/restaura el estado al terminar. */
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    const previo = JSON.stringify({ A: A, vista: vista });
+    try {
+      usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+      vista = 'nueva'; msg = '';
+      const ahora = Date.now();
+      /* Folio en Paso 4 con todo capturado (listo para avanzar) y cronómetro corriendo en
+         el Paso 4 (tramo abierto con ancla en el pasado). */
+      A = normalizar({ id:'A-SIG5', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+        proveedor:'ACME', folio:'SIG-5', verificador:'Ana', paso:4, creado:1,
+        crono:{ iniciadoEn: ahora - 120000, finEn: null, p3Ms: 60000, p4Ms: 0, tramo:{ ancla: ahora - 60000, paso: 4 } },
+        partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'10', realPV:'5', realBR:'5', real:'10' } ] });
+      A.hist = huella(A);
+      /* Se pulsa Guardar y continuar (sig) → Paso 5 = 100 %. */
+      await globalThis.__clic('sig');
+      const escrito = (globalThis.__capturado && globalThis.__capturado.datos) || null;
+      return JSON.stringify({ paso: A.paso, terminado: folioTerminado(A),
+        cronoMemoria: A.crono === undefined ? 'UNDEF' : JSON.stringify(A.crono),
+        cronoEscrito: escrito && escrito.crono ? escrito.crono : null });
+    } finally {
+      const o = JSON.parse(previo);
+      A = normalizar(o.A); vista = o.vista; msg = '';
+    }
+  })()`, sandbox));
+  ok(r.paso === 5 && r.terminado === true, "el clic en sig lleva el folio al Paso 5 terminado: paso " + r.paso);
+  ok(r.cronoEscrito && typeof r.cronoEscrito.finEn === "number" && r.cronoEscrito.finEn > 0,
+     "el guardado de sig YA incluye crono.finEn sellado: " + JSON.stringify(r.cronoEscrito));
+  ok(r.cronoEscrito && r.cronoEscrito.tramo === null, "y el tramo queda cerrado (tramo: null) en el mismo guardado");
+  ok(r.cronoEscrito && r.cronoEscrito.p4Ms >= 60000, "el paso 4 acumula su delta antes de guardar: " + (r.cronoEscrito && r.cronoEscrito.p4Ms));
+});
+
+test("FASE 2 · salir del folio hacia el Historial (nHist) cierra el tramo y guarda el acumulado", async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    const previo = JSON.stringify({ A: A, vista: vista });
+    const allReal = store.all, removeReal = store.remove;
+    try {
+      usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+      vista = 'nueva'; msg = '';
+      const ahora = Date.now();
+      A = normalizar({ id:'A-HIST', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+        proveedor:'ACME', folio:'HIST-1', verificador:'Ana', paso:3, creado:1,
+        crono:{ iniciadoEn: ahora - 90000, finEn: null, p3Ms: 0, p4Ms: 0, tramo:{ ancla: ahora - 30000, paso: 3 } },
+        partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'faltan 2', realPV:'', realBR:'', real:'' } ] });
+      A.hist = huella(A);
+      store.all = async () => [];
+      store.remove = async () => {};
+      /* El usuario pulsa la pestaña Historial (nHist): sale del folio. */
+      await globalThis.__clic('nHist');
+      /* guardar() se dispara sin await desde nHist; se le da un turno para completar. */
+      await new Promise(r => setTimeout(r, 30));
+      const escrito = (globalThis.__capturado && globalThis.__capturado.datos) || null;
+      return JSON.stringify({ vista, escrito: escrito ? escrito.crono : null,
+        finEn: escrito && escrito.crono ? escrito.crono.finEn : 'x' });
+    } finally {
+      store.all = allReal; store.remove = removeReal;
+      const o = JSON.parse(previo);
+      A = normalizar(o.A); vista = o.vista; msg = '';
+    }
+  })()`, sandbox));
+  ok(r.vista === "hist", "el clic en nHist lleva al Historial: " + r.vista);
+  ok(r.escrito && r.escrito.tramo === null, "el tramo activo quedó cerrado (tramo: null) al salir del folio: " + JSON.stringify(r.escrito));
+  ok(r.escrito && r.escrito.p3Ms >= 30000, "el Paso 3 acumuló el tiempo corrido antes de salir: " + (r.escrito && r.escrito.p3Ms));
+  ok(r.finEn === null, "salir del folio NO sella finEn (solo lo hace llegar al 100 %): " + r.finEn);
+});
+
+test("FASE 2 · apagar la pantalla (visibilitychange) NO pausa; cerrar la pestaña (pagehide) SÍ pausa", conA(async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'nueva'; msg = '';
+    const ahora = Date.now();
+    A = normalizar({ id:'A-PANT', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+      proveedor:'ACME', folio:'PANT-1', verificador:'Ana', paso:3, creado:1,
+      crono:{ iniciadoEn: ahora - 90000, finEn: null, p3Ms: 0, p4Ms: 0, tramo:{ ancla: ahora - 30000, paso: 3 } },
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'faltan 2', realPV:'', realBR:'', real:'' } ] });
+    A.hist = huella(A);
+    /* 1) Se apaga la pantalla (visibilityState = "hidden"): el tramo debe SEGUIR activo.
+       visibilitychange NO pausa el cronómetro. */
+    document.visibilityState = "hidden";
+    globalThis.__handlers.visibilitychange({});
+    const tramoTrasApagar = A.crono.tramo;
+    document.visibilityState = "visible";
+    /* 2) Se cierra la pestaña: pausarCronoAlSalir (lo que hace pagehide) SÍ cierra el tramo. */
+    const cerro = globalThis.app.pausarCronoAlSalir({ guardar: false });
+    return JSON.stringify({ tramoTrasApagar, cerro, tras: JSON.parse(JSON.stringify(A.crono)) });
+  })()`, sandbox));
+  ok(r.tramoTrasApagar && r.tramoTrasApagar.paso === 3, "apagar la pantalla NO detiene el cronómetro (el tramo sigue activo)");
+  ok(r.cerro === true && r.tras.tramo === null && r.tras.p3Ms >= 30000,
+     "salir del folio/pestaña SÍ cierra el tramo y acumula: " + JSON.stringify(r.tras));
+}));
+
+test("FASE 2 · `crono.js` está en SHELL de sw.js y en ARCHIVOS de actualizar-version-sw.mjs", () => {
+  const sw = fs.readFileSync("sw.js", "utf8");
+  const versionador = fs.readFileSync("scripts/actualizar-version-sw.mjs", "utf8");
+  ok(/SHELL\s*=\s*\[[^\]]*"\.\/crono\.js"/.test(sw), "sw.js incluye ./crono.js en el arreglo SHELL");
+  ok(/ARCHIVOS\s*=\s*\[[^\]]*"crono\.js"/.test(versionador), "actualizar-version-sw.mjs incluye crono.js en ARCHIVOS");
 });
 

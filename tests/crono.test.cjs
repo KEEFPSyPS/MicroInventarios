@@ -166,3 +166,28 @@ test("crono: cronoValido() de esquema.js coincide con el contrato que exigen las
   assert.equal(cronoValido({ p3Ms: "texto" }), false);
   assert.equal(cronoValido({ otro: 1 }), false, "solo campos del contrato");
 });
+
+/* ===== Pausa al SALIR del folio (cerrarTramo): acumula sin sellar `finEn` =====
+   Al salir del folio (Historial, otro folio, cerrar la pestaña) se cierra el tramo
+   activo para que el folio suspendido no siga acumulando tiempo. NO se toca `finEn`
+   (eso solo pasa al llegar al 100 %). Apagar la pantalla NO pausa: el tramo sigue. */
+test("cerrarTramo() acumula el delta en su paso, deja tramo null y NO sella finEn", async () => {
+  const { cerrarTramo, aplicarReglasCrono, msTotal, msPaso } = await cargar();
+  /* Tramo del Paso 3 abierto en 1000; se sale del folio en 31000 (30 s). */
+  const crono = aplicarReglasCrono(docP3(), 1000, false).crono;
+  const cerrado = cerrarTramo(crono, 31000);
+  assert.equal(cerrado.tramo, null, "el tramo activo queda cerrado (null)");
+  assert.equal(cerrado.p3Ms, 30000, "el Paso 3 acumula los 30 s corridos");
+  assert.equal(cerrado.finEn, null, "salir del folio NO sella finEn (definitivo solo al 100 %)");
+  /* Tras cerrar, el tiempo ya NO corre aunque pase mucho tiempo: el folio cerrado
+     no sigue acumulando horas en el Historial. */
+  assert.equal(msTotal({ crono: cerrado }, 31000 + 3600000), 30000, "un folio suspendido no acumula más tiempo");
+  assert.equal(msPaso({ crono: cerrado }, 3, 31000 + 3600000), 30000);
+  /* Al reabrir el folio, aplicarReglasCrono abre un tramo NUEVO (el tiempo retoma). */
+  const reabrir = docP3({ crono: cerrado });
+  const reabierto = aplicarReglasCrono(reabrir, 4000000, false).crono;
+  assert.deepEqual(reabierto.tramo, { ancla: 4000000, paso: 3 }, "reabrir el folio abre un tramo nuevo");
+  assert.equal(reabierto.p3Ms, 30000, "y conserva lo ya acumulado");
+  /* Cerrar un crono sin tramo no cambia nada. */
+  assert.deepEqual(cerrarTramo(cerrado, 999999), cerrado);
+});
