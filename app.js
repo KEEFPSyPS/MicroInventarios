@@ -1,4 +1,4 @@
-﻿/* ===========================================================================
+/* ===========================================================================
  * app.js — lógica de Microinventarios (extraída de index.html).
  * Módulo ES: importa Firebase (CDN ESM) y la config de ./firebase-config.js.
  * Se sirve como archivo estático y lo carga <script type="module" src="./app.js">.
@@ -16,7 +16,7 @@ import {firebaseConfig} from "./firebase-config.js";
 import {buscarRegistros, normalizarTexto} from "./busqueda.js";
 /* Política de FUSIÓN para el trabajo simultáneo: varios usuarios pueden capturar
    el MISMO folio y la escritura no debe pisar el trabajo del otro. Ver fusion.js. */
-import {fusionar,fusionarPantalla,marcasPendientes,asignarPids,firmar,firma,marcarCampo,CAMPOS_MARCA,requiereConfirmacionDeVaciado,dispositivoDe} from "./fusion.js";
+import {fusionar,fusionarPantalla,marcasPendientes,asignarPids,firmar,firma,marcarCampo,CAMPOS_CABECERA,CAMPOS_MARCA,requiereConfirmacionDeVaciado,dispositivoDe} from "./fusion.js";
 /* Contrato ÚNICO de datos (topes, campos, motivo/comentario). Ver esquema.js.
    Antes los topes vivían duplicados en app.js, fusion.js y firestore.rules.
    Desde aquí también sale la REGLA de qué folio está terminado (folioTerminado)
@@ -2191,6 +2191,10 @@ function puedoPisar(){
   if(autoguardando) return false;
   return !hayPendienteLocal(A);
 }
+/* La escucha en vivo la usa (para comprobar "pantalla en paz" antes de adoptar
+   el eco) y las pruebas la invocan desde el vm; el `void` evita que eslint la
+   marque como declarada y nunca usada dentro de este archivo. */
+void puedoPisar;
 
 /* ¿El usuario tiene un CAMPO ABIERTO/ENFOCADO mientras captura? Se usa como
    salvaguarda del repintado: si alguien está escribiendo (el comentario del
@@ -2369,7 +2373,13 @@ function aplicarRemoto(d){
   folioRemoto = d;
   const hayPend = hayPendienteLocal(A);
   const cambiaAlgo = antesHuella !== huella(remoto) || stepAntes !== remoto.paso;
-  if(!enfocado && !hayPend){
+  /* VISTA PREVIA DEL XML PROTEGIDA: mientras el Paso 1 muestra la extracción
+     pendiente en `#facturaMsg` esperando el clic en `#aplicarFact`, un `render()`
+     completo reconstruiría #app y BORRARÍA esa vista previa (y el botón para
+     aplicarla). En ese caso nunca se repinta la pantalla completa: el remoto ya
+     quedó en el modelo `A` (fusionado) y solo se refrescan los campos sueltos
+     que no tienen el cursor, si la vista previa no estaba en otro paso. */
+  if(!enfocado && !hayPend && !facturaPendiente){
     render();
   }else{
     pintarCamposFusionados();
@@ -2432,21 +2442,34 @@ function suscribirFolio(id){
     const d = snap.data();
     folioDesconocido = false;
     const remoto = normalizar(JSON.parse(JSON.stringify(d)));
-    const selloRem = marcaSello(remoto);
     const dispRem = dispositivoDe(remoto);
     const basePrevia = A._base || null;
-    /* ¿Es el MISMO documento que ya confirmamos como base? Es el eco del
-       autoguardado propio (o un reenvío del SDK): no se repinta ni se avisa. Si la
-       pantalla ya no tiene pendientes, se corta el autoguardado programado (lo
-       recibido YA está en el servidor). */
-    if(basePrevia && huella(remoto) === huella(basePrevia) && selloRem === marcaSello(basePrevia) && dispRem === dispositivoDe(basePrevia)){
+    /* ¿Es el MISMO documento que ya confirmamos como base? Es el ECO de nuestro
+       propio guardado (o un reenvío del SDK): no se repinta, no se avisa y NO se
+       ejecuta aplicarRemoto(). Por qué NO se compara el sello: después de guardar(),
+       `A._base.actualizadoEn` es el sentinela `serverTimestamp()` (se clona como
+       `{}` → `[object Object]`), mientras que el snapshot ya trae el Timestamp real
+       del servidor; los sellos nunca coinciden y el eco se tomaba por un cambio
+       ajeno. Se compara la HUELLA (el contenido, que sí es idéntico) + que el
+       documento lo haya sellado ESTE dispositivo (`dispositivoId` propio).
+       Al reconocer el eco se actualiza SILENCIOSAMENTE la base con el documento del
+       servidor (con su sello real), para que la siguiente comparación ya tenga el
+       sello bueno y el estado de "base confirmada" quede al día. */
+    if(basePrevia && huella(remoto) === huella(basePrevia) && dispRem && dispRem === dispositivoDe(basePrevia)){
+      A._base = JSON.parse(JSON.stringify(remoto));
+      A._remoto = JSON.parse(JSON.stringify(d));
       folioRemoto = d;
+      folioDesconocido = false;
       if(!hayPendienteLocal(A) && autoguardadoTimer){ clearTimeout(autoguardadoTimer); autoguardadoTimer = null; }
       return;
     }
-    /* Reenvío idéntico del último remoto ya aplicado: nada nuevo que mostrar. */
-    if(folioRemoto && selloRem === marcaSello(folioRemoto) && dispRem === dispositivoDe(folioRemoto)
+    /* Reenvío idéntico del último remoto ya aplicado: nada nuevo que mostrar. La
+       igualdad se decide por CONTENIDO (huella); el sello solo se usa cuando ambos
+       documentos lo traen de verdad (no un sentinela sin sello). */
+    if(folioRemoto && dispRem === dispositivoDe(folioRemoto)
        && huella(remoto) === huella(normalizar(folioRemoto)) && basePrevia && huella(remoto) === huella(basePrevia)){
+      A._base = JSON.parse(JSON.stringify(remoto));
+      A._remoto = JSON.parse(JSON.stringify(d));
       return;
     }
     aplicarRemoto(d);
@@ -2613,10 +2636,6 @@ async function renderHist(){
       }
     }
   }
-  /* Se separa lo que sigue EN CAPTURA de lo terminado: el trabajo a medias es lo
-     que hay que retomar, y antes se perdía entre los registros completos. */
-  const enCaptura = list.filter(a=>!completa(a));
-  const terminadas = list.filter(a=>completa(a));
   /* Las funciones que usa historial.js viven aquí: se pasan explícitas para que el
      módulo siga siendo puro y probable fuera del navegador. `avance` es la barra
      de progreso (esquema.js:barraAvanceHTML) que se pinta dentro de la celda de
@@ -2625,13 +2644,22 @@ async function renderHist(){
                  avance: (a, opciones)=>barraAvanceHTML(a, opciones) };
   /* Arma el conjunto de filas (con o sin filtro) con cuerpoHistorial(): devuelve
      { html, mapa } donde `mapa` son las partidas que coincidieron con la búsqueda. */
-  const cuerpoDe = filtrado=>cuerpoHistorial(filtrado, enCaptura, terminadas, deps);
+  const cuerpoDe = (filtrado, enCaptura, terminadas)=>cuerpoHistorial(filtrado, enCaptura, terminadas, deps);
   $("#app").innerHTML = vistaHistorial({ hoy, esc, aviso: msg });
   /* Repinta SOLO el cuerpo de la tabla y el contador. Así el input no pierde el
-     foco mientras el usuario escribe (no se reconstruye toda la tarjeta). */
+     foco mientras el usuario escribe (no se reconstruye toda la tarjeta).
+     IMPORTANTE (historial en vivo): la lista se LEE de `window._list` en CADA
+     repintado —no la `list` inicial capturada por closure—, porque vigilarHistorial()
+     reemplaza `window._list` cuando llega un cambio por onSnapshot. Al leer la
+     lista actual se recalculan `enCaptura` y `terminadas` cada vez, de modo que un
+     folio que pasa de "En captura" a "Terminadas" (o que aparece/desaparece) se ve
+     al instante sin recargar y sin perder el texto del buscador. */
   const pintarCuerpo = texto=>{
-    const filtrado = buscarRegistros(list, texto);
-    const {html, mapa} = cuerpoDe(filtrado);
+    const actual = Array.isArray(window._list) ? window._list : list;
+    const enCaptura = actual.filter(a=>!completa(a));
+    const terminadas = actual.filter(a=>completa(a));
+    const filtrado = buscarRegistros(actual, texto);
+    const {html, mapa} = cuerpoDe(filtrado, enCaptura, terminadas);
     /* Los términos (ya normalizados) se usan para realzar con <mark>. */
     const terminos = String(texto||"").split(/\s+/).filter(Boolean);
     const tbody = document.getElementById("histCuerpo");
@@ -2640,7 +2668,7 @@ async function renderHist(){
        nodos se arman aquí con textContent/<mark> (resaltarCoincidencias). */
     if(tbody) tbody.querySelectorAll("ul[data-match]").forEach(ul=>{
       const idxs = mapa.get(ul.dataset.match) || [];
-      const reg = list.find(x=>x.id===ul.dataset.match);
+      const reg = actual.find(x=>x.id===ul.dataset.match);
       if(!reg) return;
       idxs.forEach(i=>{
         const p = (reg.partidas||[])[i]; if(!p) return;
@@ -2662,17 +2690,16 @@ async function renderHist(){
       });
     });
     const cuenta = document.getElementById("buscarCuenta");
-    const resumenCuenta = cuentaBuscador(texto, filtrado.length, list.length);
+    const resumenCuenta = cuentaBuscador(texto, filtrado.length, actual.length);
     if(cuenta) cuenta.textContent = resumenCuenta.texto;
     const btn = document.getElementById("limpiarHist");
     if(btn) btn.hidden = !resumenCuenta.limpiarVisible;
   };
-  /* Estado inicial (sin filtro): se pinta todo el cuerpo una vez. */
-  pintarCuerpo("");
-  /* Al pintar de cero, el input arranca vacío; se enfoca para operar con teclado. */
   window._histLista = list;
   window._histPintar = pintarCuerpo;
   window._list = list; msg="";
+  /* Estado inicial (sin filtro): se pinta todo el cuerpo una vez. */
+  pintarCuerpo("");
   /* HISTORIAL EN VIVO: cualquier alta/cambio/borrado hecho desde otro dispositivo
      se ve solo, sin recargar y sin perder el texto del buscador. */
   vigilarHistorial();
@@ -2883,6 +2910,17 @@ document.addEventListener("change", async e=>{
     }
     return;
   }
+  await leerArchivoFactura(archivo);
+  /* Se limpia el input para que el archivo deje de estar referenciado. */
+  t.value = "";
+});
+
+/* Lee UN archivo elegido en el Paso 1 o en el Paso 2 (XML/PDF) y deja la vista
+   previa en #facturaMsg esperando el clic en `#aplicarFact`. Vive como función
+   propia (en vez de dentro del manejador `change`) para que las pruebas puedan
+   reproducir EXACTAMENTE este flujo sin depender del registro de listeners del
+   DOM. No lanza: cualquier fallo de lectura se anuncia en la propia caja. */
+async function leerArchivoFactura(archivo){
   const caja = document.getElementById("facturaMsg");
   if(caja) caja.innerHTML = `<div class="msg">Leyendo <strong>${esc(archivo.name)}</strong>…</div>`;
   const bLimpiar = document.getElementById("limpiarFact");
@@ -2923,12 +2961,10 @@ document.addEventListener("change", async e=>{
   }catch(err){
     if(caja) caja.innerHTML = `<div class="msg">No se pudo leer el archivo: ${esc(err.message||err)}</div>`;
   }finally{
-    /* Se limpia el input para que el archivo deje de estar referenciado. */
-    t.value = "";
     /* Los datos tomados del CFDI (folio/proveedor/fecha o partidas) se guardan solos. */
     if(vista === "nueva") programarAutoguardado();
   }
-});
+}
 
 /* El botón "Limpiar" del buscador del Historial: borra el texto, repinta y
    devuelve el foco al campo. Va en su propio listener (síncrono) para no entrar

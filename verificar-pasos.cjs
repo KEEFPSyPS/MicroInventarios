@@ -1,4 +1,4 @@
-﻿/* ===========================================================================
+/* ===========================================================================
  * verificar-pasos.cjs — Pruebas de flujo de Microinventarios (node:test).
  * ---------------------------------------------------------------------------
  * Ejecuta el script REAL de app.js en un DOM mínimo dentro de un contexto vm y
@@ -232,6 +232,10 @@ vm.runInContext([
   "  pasoCompleto, llegoAlUltimoPaso,",
   "  renderHist: () => renderHist(),",
   "  procesarLoteXML, auditoriaDesdeCFDI, claveFacturaDe, partidasDeCFDI, extraerXML,",
+  "  leerArchivoFactura, pintarExtraccion, aplicarExtraccion, CAMPOS_CABECERA,",
+  "  pintarCamposFusionados: () => pintarCamposFusionados(), refrescarEnfocado: () => refrescarEnfocado(),",
+  "  aplicarRemoto: (d) => aplicarRemoto(d), hayPendienteLocal: (a) => hayPendienteLocal(a),",
+  "  vigilarHistorial, cortarHistorial, idDispositivo, leerFactura,",
   "  textoIndicador, texto: () => nodo('app').innerHTML, estado: () => ({vista, msg}), cloud,",
   "  avisoRemoto, desuscribirFolio, suscribirFolio, marcaSello,",
   "  problemaDePermiso, motivoPermiso, msgNoGuardado, AVISO_PERMISO, AVISO_RED, firebaseError,",
@@ -2392,4 +2396,183 @@ test("borrado: ya NO existe el mensaje de autor/gerencia y el folio ajeno se bor
   ok(r.borrado === "borrado", "el documento se elimina");
   ok(/Eliminado por refaccionariahepa@gmail\.com/.test(r.constancia),
     "queda constancia de quién lo eliminó en el historial: " + r.constancia);
+});
+
+/* ============ FASE 1 · Eco de onSnapshot, vista previa de XML y CAMPOS_CABECERA ============
+   Tres fallos reales corregidos en la Fase 1:
+     1) app.js no importaba CAMPOS_CABECERA → pintarCamposFusionados()/refrescarEnfocado()
+        lanzaban ReferenceError (el lint lo marcaba como no-undef).
+     2) El ECO del propio guardado en onSnapshot(): tras guardar(), A._base.actualizadoEn es el
+        sentinela serverTimestamp() ([object Object]) y el snapshot trae el Timestamp real, así
+        que los sellos nunca coincidían. Si además no había foco ni pendientes, aplicarRemoto()
+        llamaba render() completo y BORRABA la vista previa del XML en #facturaMsg (el botón
+        #aplicarFact desaparecía y facturaPendiente quedaba huérfana).
+     3) El Historial en vivo no se actualizaba: pintarCuerpo capturaba por closure list,
+        enCaptura y terminadas, así que un cambio de onSnapshot se pintaba con la lista vieja. */
+
+test("FASE 1 · 1 XML: el eco de onSnapshot NO borra la vista previa de #facturaMsg", async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'nueva'; msg = '';
+    A = normalizar(blank());
+    A.fecha = '2026-10-23'; A.proveedor = 'Refaccionaria del Norte'; A.folio = 'A-1001'; A.paso = 1;
+    A = normalizar(A);
+    const archivo = { name:'a.xml', size:10, text:() => Promise.resolve(globalThis.__xmlA) };
+    await leerArchivoFactura(archivo);
+    const previaAntes = (nodo('facturaMsg') && nodo('facturaMsg').innerHTML) || '';
+    const pendienteAntes = !!facturaPendiente && facturaPendiente.partidas.length;
+    /* Se guarda como lo haría el autoguardado: _base queda con el sentinela serverTimestamp()
+       (se clona como {} -> marcaSello 0) y el documento REAL del servidor trae el Timestamp. */
+    await guardar();
+    /* En producción, store.save() devuelve el documento con actualizadoEn =
+       serverTimestamp() (sentinela); al clonarlo queda {} → marcaSello() = 0. El stub
+       de transacción cambia el sentinela por un número al guardar; se reproduce aquí el
+       estado REAL de A._base tras guardar() para que la prueba sea fiel. */
+    const sentinela = serverTimestamp();
+    const baseComoEnProd = JSON.parse(JSON.stringify(A._base));
+    baseComoEnProd.actualizadoEn = JSON.parse(JSON.stringify(sentinela));
+    baseComoEnProd.actualizado = 0;
+    A._base = baseComoEnProd;
+    const selloBase = marcaSello(A._base);
+    /* La escucha se abre para el folio en pantalla (render() la abre; se asegura aquí). */
+    suscribirFolio(A.id);
+    const cb = globalThis.__snapCb;
+    /* El SERVIDOR devuelve el mismo contenido, con un sello REAL distinto del sentinela
+       serverTimestamp() de la base (se usa un sello en texto porque sobrevive al
+       JSON.parse(JSON.stringify(d)) de suscribirFolio(), igual que el Timestamp del SDK
+       sobrevive a la serialización real: marcaSello(remoto) da un valor != 0). Es el eco
+       del propio guardado, NO un cambio ajeno. */
+    const docServidor = JSON.parse(JSON.stringify(A._base));
+    docServidor.actualizadoEn = "srv-1700001234567"; docServidor.actualizado = 1700001234567;
+    let errorEco = '';
+    try { cb({ exists:()=>true, data:()=>(docServidor) }); }
+    catch (e) { errorEco = String(e && (e.stack || e.message) || e); }
+    const previaDespues = (nodo('facturaMsg') && nodo('facturaMsg').innerHTML) || '';
+    /* ¿Sigue pendiente la extracción para el botón Cargar partidas? */
+    const pendNow = typeof facturaPendiente !== 'undefined' && facturaPendiente;
+    const siguePendiente = !!(pendNow && pendNow.partidas && pendNow.partidas.length);
+    return JSON.stringify({
+      previaAntes, previaDespues, imagenIgual: previaAntes === previaDespues,
+      tieneBoton: /aplicarFact/.test(previaDespues),
+      pendienteAntes, siguePendiente, errorEco,
+      selloBase, selloBaseReal: typeof selloBase === 'number' && selloBase > 0,
+      hayCallback: typeof cb === 'function'
+    });
+  })()`, Object.assign(sandbox, { __xmlA: leerXML("cfdi-valido-a.xml") })));
+  ok(r.hayCallback === true, "la escucha del folio está abierta (suscribirFolio)");
+  ok(r.pendienteAntes > 0, "tras leer el XML queda la vista previa pendiente en #facturaMsg");
+  ok(/aplicarFact/.test(r.previaAntes), "la vista previa trae el botón Cargar partidas (#aplicarFact)");
+  ok(r.imagenIgual === true, "el eco de onSnapshot NO toca #facturaMsg: la vista previa queda IGUAL");
+  ok(r.tieneBoton === true, "el botón #aplicarFact sigue en pantalla tras el eco");
+  ok(r.siguePendiente === true, "facturaPendiente sigue viva tras el eco (no se perdió la extracción)");
+  ok(r.selloBaseReal === false, "la base confirmada tras guardar() lleva el sentinela serverTimestamp() (sin sello real)");
+  ok(!/Actualizado desde otro dispositivo/.test(String(vm.runInContext("avisoRemoto()", sandbox))),
+     "el eco propio no se anuncia como cambio de otro dispositivo");
+  /* Y luego de aplicar, el folio queda con las partidas del XML. */
+  const n = JSON.parse(await vm.runInContext(`(async function(){
+    const n = aplicarExtraccion();
+    return JSON.stringify({ n, ps: A.partidas.map(p => p.codigo) });
+  })()`, sandbox));
+  ok(n.n === 2 && n.ps.length === 2, "después del eco la vista previa se puede aplicar igual: " + JSON.stringify(n));
+});
+
+test("FASE 1 · LOTE de XML: los guardados del lote no borran el resumen de #facturaMsg", async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'nueva'; msg = ''; A = normalizar(blank());
+    /* Dos XML distintos (a y b) como lote. Se procesa con la función real del flujo. */
+    const lote = [
+      { name:'a.xml', size:10, text:() => Promise.resolve(globalThis.__xmlA) },
+      { name:'b.xml', size:10, text:() => Promise.resolve(globalThis.__xmlB) }
+    ];
+    const res = await procesarLoteXML(lote);
+    const resumenAntes = (nodo('facturaMsg') && nodo('facturaMsg').innerHTML) || '';
+    const tieneResumenLote = /lista-lote/.test(resumenAntes);
+    /* El lote guardó cada auditoría por transacción; se abre la escucha del ÚLTIMO folio
+       guardado (como lo haría abrirla desde el Historial) y el servidor devuelve su eco. */
+    const ultimo = JSON.parse(JSON.stringify(globalThis.__remoto));
+    A = normalizar(JSON.parse(JSON.stringify(ultimo)));
+    A._base = JSON.parse(JSON.stringify(ultimo)); A._remoto = JSON.parse(JSON.stringify(ultimo));
+    A.hist = huella(A);
+    suscribirFolio(A.id);
+    const cb = globalThis.__snapCb;
+    cb({ exists:()=>true, data:()=>(JSON.parse(JSON.stringify(ultimo))) });
+    const resumenDespues = (nodo('facturaMsg') && nodo('facturaMsg').innerHTML) || '';
+    return JSON.stringify({ guardados: res.guardados.length, resumenAntes,
+      resumenDespues, igual: resumenAntes === resumenDespues, tieneResumenLote });
+  })()`, Object.assign(sandbox, { __xmlA: leerXML("cfdi-valido-a.xml"), __xmlB: leerXML("cfdi-valido-b.xml") })));
+  ok(r.guardados === 2, "el lote guarda las 2 auditorías: " + r.guardados);
+  ok(r.tieneResumenLote === true, "el lote deja su resumen en #facturaMsg (lista-lote)");
+  ok(r.igual === true, "el eco de onSnapshot tras el lote NO borra el resumen de #facturaMsg");
+});
+
+test("FASE 1 · CAMPOS_CABECERA está importado: pintarCamposFusionados() y refrescarEnfocado() funcionan", conA(async () => {
+  const r = JSON.parse(await vm.runInContext(`(function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'nueva'; msg = '';
+    A = normalizar({ id:'A-CAB', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+      proveedor:'ACME', folio:'CAB-1', verificador:'Ana', paso:3, creado:1,
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'5', recib:'4', realPV:'2', realBR:'1', real:'3', motivo:'falta 1' } ] });
+    /* Se cambian valores de cabecera en el modelo y se pintan los campos: antes este
+       camino lanzaba ReferenceError: CAMPOS_CABECERA is not defined. */
+    A.proveedor = 'PROVEEDOR NUEVO'; A.folio = 'CAB-2';
+    const campos = CAMPOS_CABECERA.slice();
+    let errorPintar = '', errorRefrescar = '';
+    try { pintarCamposFusionados(); } catch (e) { errorPintar = String(e && e.message || e); }
+    try { refrescarEnfocado(); } catch (e) { errorRefrescar = String(e && e.message || e); }
+    /* El DOM del test no normaliza ese selector: cae a un nodo 'gen:' + selector. Se
+       comprueba que el campo de proveedor recibió el valor del modelo. */
+    const prov = document.querySelector('[data-i="c"][data-k="proveedor"]').value;
+    return JSON.stringify({ campos, errorPintar, errorRefrescar, prov });
+  })()`, sandbox));
+  ok(Array.isArray(r.campos) && r.campos.includes("proveedor") && r.campos.includes("folio"),
+     "CAMPOS_CABECERA trae la cabecera fusionable: " + JSON.stringify(r.campos));
+  ok(r.errorPintar === "", "pintarCamposFusionados() no lanza ReferenceError: '" + r.errorPintar + "'");
+  ok(r.errorRefrescar === "", "refrescarEnfocado() no lanza ReferenceError: '" + r.errorRefrescar + "'");
+  ok(r.prov === "PROVEEDOR NUEVO", "el campo de proveedor recibió el valor del modelo: '" + r.prov + "'");
+}));
+
+test("FASE 1 · Historial en vivo: onSnapshot actualiza enCaptura/terminadas SIN perder el texto del buscador", async () => {
+  const r = JSON.parse(await vm.runInContext(`(async function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'hist'; msg = '';
+    A = normalizar(blank());
+    globalThis.__lsDel('purga_vista');
+    const reciente = {
+      id:'EN-CAPTA', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+      proveedor:'Proveedor UNO', folio:'CAP-1', paso:3, creado: Date.now() - 1000, verificador:'Ana',
+      partidas:[{ pid:'p1', codigo:'A1', desc:'Pieza', fact:'5', recib:'3', realPV:'', realBR:'', real:'', motivo:'faltan 2' }]
+    };
+    const allReal = store.all, removeReal = store.remove;
+    store.all = async () => [ JSON.parse(JSON.stringify(reciente)) ];
+    store.remove = async () => {};
+    await renderHist();
+    const cuerpoAntes = (nodo('histCuerpo') && nodo('histCuerpo').innerHTML) || '';
+    /* El usuario escribe en el buscador: el texto NO debe perderse con el cambio en vivo. */
+    const inp = nodo('buscarHist'); inp.value = 'Pieza';
+    /* Llega un cambio en vivo: la MISMA auditoría pasó a TERMINADA (Paso 5, con real y sin
+       diferencia) y la lista que entrega onSnapshot ya la trae terminada. */
+    const terminada = JSON.parse(JSON.stringify(reciente));
+    terminada.paso = 5; terminada.partidas[0].recib = '5'; terminada.partidas[0].motivo = '';
+    terminada.partidas[0].realPV = '3'; terminada.partidas[0].realBR = '2'; terminada.partidas[0].real = '5';
+    const cb = globalThis.__snapCb;
+    /* vigilarHistorial() usó onSnapshot(collection); el stub deja en __snapCb el callback
+       de la última escucha abierta (la del Historial). */
+    cb({ docs: [ { data: () => JSON.parse(JSON.stringify(terminada)) } ] });
+    const cuerpoDespues = (nodo('histCuerpo') && nodo('histCuerpo').innerHTML) || '';
+    const enLista = (window._list || []).map(x => x.id);
+    const textoTrasSnapshot = inp.value;
+    cortarHistorial();
+    store.all = allReal; store.remove = removeReal;
+    return JSON.stringify({ cuerpoAntes, cuerpoDespues, enLista, textoTrasSnapshot,
+      hayCb: typeof cb === 'function' });
+  })()`, sandbox));
+  ok(r.hayCb === true, "el Historial abre su escucha en vivo (onSnapshot)");
+  ok(/EN-CAPTA/.test(r.cuerpoAntes), "al abrir, el folio en captura se pinta en la tabla");
+  ok(r.enLista.includes("EN-CAPTA"), "window._list recibe la lista del snapshot");
+  ok(r.cuerpoDespues !== r.cuerpoAntes, "el cuerpo de la tabla se repinta con la lista nueva");
+  ok(/EN-CAPTA/.test(r.cuerpoDespues), "el folio terminado sigue en la tabla (ya como terminado)");
+  ok(r.enLista.length === 1, "la lista en vivo tiene el folio actualizado: " + r.enLista.join(","));
+  ok(r.textoTrasSnapshot === "Pieza", "el texto del buscador se conserva tras el cambio en vivo: '" + r.textoTrasSnapshot + "'");
+  ok(!/En captura/.test(r.cuerpoDespues), "el cuerpo repintado ya no lo muestra como En captura (enCaptura/terminadas recalculados con la lista nueva)");
 });
