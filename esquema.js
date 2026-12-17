@@ -302,37 +302,58 @@ export function barraAvanceHTML(a, opciones) {
   );
 }
 
-/* ===== CRONÓMETRO DE CONTEO (Fase 2) — contrato ÚNICO =====
+/* ===== CRONÓMETRO DE CONTEO — contrato ÚNICO =====
    El documento puede llevar un campo opcional `crono` (ver crono.js y
-   firestore.rules:cronoValido()):
+   firestore.rules:cronoValido()). Modelo: SESIONES POR DISPOSITIVO + UNIÓN DE
+   INTERVALOS (cada dispositivo es dueño de su sesión activa; al cerrarla su
+   tramo pasa a un intervalo cerrado y los traslapados se cuentan UNA vez).
      crono = {
-       iniciadoEn: int>0 | null,
-       finEn:      int>0 | null,
-       p3Ms:       int>=0,
-       p4Ms:       int>=0,
-       tramo:      null | { ancla: int>0, paso: 3|4 }
+       iniciadoEn: int>0 | null,                  inicio (1er dato del Paso 3)
+       finEn:      int>0 | null,                  fin definitivo (folioTerminado)
+       p3Ms/p4Ms:  int>=0,                        LEGADO (o suma derivada)
+       tramo:      null | { ancla, paso },        LEGADO (tramo compartido previo)
+       baseP3Ms/baseP4Ms: int>=0,                 tiempo plegado (legado/migrado)
+       p3Tramos/p4Tramos: [[ini, fin], ...],      intervalos CERRADOS (compactados)
+       activos:    { [dispositivoId]: { ancla: int>0, paso: 3|4 } },
+       cierres:    { [dispositivoId]: int>0 }
      }
-   Los cinco campos son OPCIONALES a nivel documento (folios anteriores no lo
-   traen y muestran «Sin registro»). Aquí viven los TOPES que replica
-   firestore.rules para que cliente y servidor no se separen. */
+   TODOS los campos son OPCIONALES a nivel documento (folios anteriores no lo
+   traen y muestran «Sin registro»; folios del formato previo siguen valiendo).
+   Aquí viven los TOPES que replica firestore.rules para que cliente y servidor no
+   se separen. */
 export const CRONO_TOPE_MS = 90 * 24 * 60 * 60 * 1000; /* tope de DURACIÓN (90 días en ms) */
-export const CRONO_CAMPOS = ["iniciadoEn", "finEn", "p3Ms", "p4Ms", "tramo"];
+export const CRONO_CAMPOS = ["iniciadoEn", "finEn", "p3Ms", "p4Ms", "tramo",
+  "baseP3Ms", "baseP4Ms", "p3Tramos", "p4Tramos", "activos", "cierres"];
+/* Tope de intervalos cerrados por paso (DEBE coincidir con crono.js:CRONO_MAX_TRAMOS
+   y con firestore.rules: `tramos.size() <= 24`). */
+export const CRONO_MAX_TRAMOS = 24;
+/* Tope de dispositivos con sesión activa / marca de cierre en el documento. */
+export const CRONO_MAX_ACTIVOS = 32;
+export const CRONO_MAX_CIERRES = 32;
+/* Longitud máxima del id de dispositivo dentro de `activos`/`cierres` (mismo
+   tope que fusion.js:dispositivoDe y firestore.rules). */
+export const CRONO_MAX_DISPOSITIVO = 128;
 
 /* ¿El valor del cronómetro cabe en el esquema que validan las reglas? Se usa en
    guardable*() para no intentar escribir algo que el servidor rechazaría (y así
    explicar el problema antes que recibir un permission-denied confuso).
-   Los SELLOS (iniciadoEn/finEn/ancla) son marcas de tiempo epoch en ms
-   (int > 0); las DURACIONES (p3Ms/p4Ms) son int >= 0 con tope de 90 días. */
+   SELLOS (iniciadoEn/finEn/ancla) = epoch ms (int > 0); DURACIONES
+   (p3Ms/p4Ms/baseP3Ms/baseP4Ms) = int >= 0 con tope de 90 días; TRAMOS = pares
+   [ini, fin] enteros con ini>0, fin>=ini y acotados; ACTIVOS = mapa de hasta
+   CRONO_MAX_ACTIVOS dispositivos con {ancla, paso}; CIERRES = mapa de hasta
+   CRONO_MAX_CIERRES sellos. Un valor PRESENTE pero inválido → false. */
 export function cronoValido(c) {
   if (c == null) return true;                         /* opcional */
   if (typeof c !== "object" || Array.isArray(c)) return false;
   if (Object.keys(c).some((k) => !CRONO_CAMPOS.includes(k))) return false;
   const esSello = (v) => Number.isInteger(v) && v > 0;
   const esDuracion = (v) => Number.isInteger(v) && v >= 0 && v <= CRONO_TOPE_MS;
+  const esPaso = (v) => v === 3 || v === 4;
+  const esClave = (k) => typeof k === "string" && k.trim() !== "" && k.length <= CRONO_MAX_DISPOSITIVO;
   for (const k of ["iniciadoEn", "finEn"]) {
     if (k in c && c[k] !== null && !esSello(c[k])) return false;
   }
-  for (const k of ["p3Ms", "p4Ms"]) {
+  for (const k of ["p3Ms", "p4Ms", "baseP3Ms", "baseP4Ms"]) {
     if (k in c && !esDuracion(c[k])) return false;
   }
   if ("tramo" in c && c.tramo !== null) {
@@ -340,7 +361,47 @@ export function cronoValido(c) {
     if (typeof t !== "object" || Array.isArray(t)) return false;
     if (Object.keys(t).some((k) => k !== "ancla" && k !== "paso")) return false;
     if (!esSello(t.ancla)) return false;
-    if (t.paso !== 3 && t.paso !== 4) return false;
+    if (!esPaso(t.paso)) return false;
+  }
+  /* Cada intervalo CERRADO viaja como mapa { i, f } (Firestore no admite arrays
+     anidados); en memoria/fusión son pares [ini, fin]. Aquí se aceptan ambos. */
+  const esIntervalo = (iv) => {
+    let ini, fin;
+    if (Array.isArray(iv) && iv.length === 2) { ini = iv[0]; fin = iv[1]; }
+    else if (iv && typeof iv === "object" && !Array.isArray(iv)) {
+      if (Object.keys(iv).some((x) => x !== "i" && x !== "f")) return false;
+      ini = iv.i; fin = iv.f;
+    } else return false;
+    return esSello(ini) && esSello(fin) && fin >= ini;
+  };
+  for (const k of ["p3Tramos", "p4Tramos"]) {
+    if (!(k in c)) continue;
+    const lista = c[k];
+    if (!Array.isArray(lista) || lista.length > CRONO_MAX_TRAMOS) return false;
+    if (!lista.every(esIntervalo)) return false;
+  }
+  if ("activos" in c) {
+    const a = c.activos;
+    if (!a || typeof a !== "object" || Array.isArray(a)) return false;
+    const claves = Object.keys(a);
+    if (claves.length > CRONO_MAX_ACTIVOS) return false;
+    for (const k of claves) {
+      if (!esClave(k)) return false;
+      const v = a[k];
+      if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+      if (Object.keys(v).some((x) => x !== "ancla" && x !== "paso")) return false;
+      if (!esSello(v.ancla) || !esPaso(v.paso)) return false;
+    }
+  }
+  if ("cierres" in c) {
+    const m = c.cierres;
+    if (!m || typeof m !== "object" || Array.isArray(m)) return false;
+    const claves = Object.keys(m);
+    if (claves.length > CRONO_MAX_CIERRES) return false;
+    for (const k of claves) {
+      if (!esClave(k)) return false;
+      if (!esSello(m[k])) return false;
+    }
   }
   return true;
 }

@@ -24,9 +24,10 @@ import {fusionar,fusionarPantalla,marcasPendientes,asignarPids,firmar,firma,marc
    pantalla de captura, el Historial y el PDF hablen del MISMO criterio. */
 import {MAX_PARTIDAS,TOPES,ULTIMO_PASO,textoLimitado,textosPartidaValidos,motivoVisible,motivoVigente,tieneComentario,
         pasoCompleto,folioTerminado,avanceFolio,barraAvanceHTML,textoAvance,cronoValido} from "./esquema.js";
-/* Cronómetro de conteo (Fase 2): módulo puro con la política de tramos. Ver crono.js. */
+/* Cronómetro de conteo: módulo puro con la política de SESIONES POR DISPOSITIVO.
+   Ver crono.js. */
 import {normalizarCrono,aplicarReglasCrono,tieneCrono,formatearMs,msPaso,msTotal,
-        pasoDeCrono,cerrarTramo} from "./crono.js";
+        pasoDeCrono,cerrarSesion} from "./crono.js";
 /* Purga automática de folios vencidos (7 días tras finalizar). Ver depuracion.js.
    `separarVencidos` se usa para purgar SIN lecturas extra cuando el Historial ya
    trajo la lista (una sola lectura de Firestore sirve para las dos cosas). */
@@ -558,7 +559,12 @@ const store = {
            el ID interno de ESTE dispositivo (nunca el heredado del remoto). Es lo
            que permite a los demás saber que el cambio vino "de otro dispositivo"
            aunque todos usen el mismo correo. */
-        const docFinal = fusionar(remoto, a, { por, en: Date.now(), dispositivo: idDispositivo() });
+        /* `cronoAbierto`: este dispositivo está en captura (paso 3/4 con datos).
+           Solo entonces puede adoptar la sesión remota de SU propio dispositivo
+           si no la cerró; si ya cerró (p. ej. al salir) no revive. */
+        const enCaptura = vista === "nueva" && a && A && a.id === A.id &&
+          !folioTerminado(a) && (Math.trunc(Number(a.paso)) === 3 || Math.trunc(Number(a.paso)) === 4);
+        const docFinal = fusionar(remoto, a, { por, en: Date.now(), dispositivo: idDispositivo(), cronoAbierto: enCaptura });
         /* El sello de tiempo se escribe como sentinela del SERVIDOR: no se puede
            falsificar ni reutilizar el de una lectura anterior. */
         docFinal.actualizadoEn = serverTimestamp();
@@ -1249,8 +1255,9 @@ function normalizar(a){
      "Sin registro"). Los acumulados nunca pueden ser negativos y el fin detiene
      cualquier tramo. */
   if(a.crono != null){
-    const c = normalizarCrono(a.crono);
-    if(c.iniciadoEn || c.finEn || c.p3Ms > 0 || c.p4Ms > 0 || c.tramo) a.crono = c;
+    const c = normalizarCrono(a.crono, { dispositivo: idDispositivo(), ahora: Date.now() });
+    if(c.iniciadoEn || c.finEn || c.p3Ms > 0 || c.p4Ms > 0 ||
+       c.p3Tramos.length || c.p4Tramos.length || Object.keys(c.activos).length) a.crono = c;
     else delete a.crono;
   } else {
     delete a.crono;
@@ -1882,7 +1889,8 @@ function actualizarBarraAvance(){
 function actualizarCrono(ahora){
   if(!A) return false;
   const t = ahora == null ? Date.now() : ahora;
-  const r = aplicarReglasCrono(A, t, folioTerminado(A));
+  const disp = idDispositivo();
+  const r = aplicarReglasCrono(A, t, folioTerminado(A), { dispositivo: disp });
   const antes = JSON.stringify(normalizarCrono(A.crono));
   const despues = JSON.stringify(r.crono);
   if(despues !== antes){ A.crono = r.crono; }
@@ -1890,25 +1898,29 @@ function actualizarCrono(ahora){
   return despues !== antes;
 }
 
-/* PAUSA AL SALIR DEL FOLIO (Fase 2, punto 3).
+/* PAUSA AL SALIR DEL FOLIO: cierra SOLO LA SESIÓN DE ESTE DISPOSITIVO.
    Regla: apagar la pantalla (`visibilitychange`) NO detiene el cronómetro —el
    tiempo sigue corriendo por marcas de tiempo reales—, pero SALIR DEL FOLIO (ir
    al Historial, empezar/cambiar a otro folio, o cerrar la pestaña en `pagehide`)
-   SÍ debe cerrar el tramo activo para que un folio suspendido no siga acumulando
-   horas mientras está cerrado.
-   Cierra el tramo con `cerrarTramo()` (suma el delta al paso activo y deja
-   `tramo: null`), SIN tocar `finEn` (el fin definitivo es solo al llegar al
-   100 %), y respalda en local. Opciones:
-     · `{ guardar: true }` → además persiste el acumulado de inmediato (para las
-       salidas que no llaman a guardar() por sí mismas: Historial, "nuevo", lote).
-     Las salidas que YA llaman a `guardar()` después (cambiar de folio) usan
-     `{ guardar: false }` para que el acumulado viaje en ese mismo guardado.
-   Devuelve true si cerró un tramo. */
+   SÍ cierra la sesión de ESTE dispositivo para que un folio suspendido no siga
+   acumulando horas mientras está cerrado. Las sesiones de los OTROS dispositivos
+   que siguen abiertos NO se tocan.
+   Convierte el tramo propio `[ancla, ahora]` en un intervalo CERRADO
+   (`p3Tramos`/`p4Tramos`), borra `activos[miId]` y anota `cierres[miId]`, SIN
+   tocar `finEn` (el fin definitivo es solo al llegar al 100 %). Opciones:
+     · `{ guardar: true }` → además persiste de inmediato (para las salidas que
+       no llaman a guardar() por sí mismas: Historial, "nuevo", lote).
+       Las salidas que YA llaman a `guardar()` después (cambiar de folio) usan
+       `{ guardar: false }` para que todo viaje en ese mismo guardado.
+   Devuelve true si cerró una sesión. */
 function pausarCronoAlSalir(opciones){
   if(vista !== "nueva") return false;             /* solo hay cronómetro de un folio ABIERTO en captura */
-  if(!A || !A.crono || !A.crono.tramo) return false;
+  if(!A || !A.crono) return false;
+  const disp = idDispositivo();
   const ahora = Date.now();
-  const cerrado = cerrarTramo(A.crono, ahora);
+  const antes = JSON.stringify(normalizarCrono(A.crono));
+  const cerrado = cerrarSesion(A.crono, { dispositivo: disp, ahora });
+  const cerro = JSON.stringify(cerrado) !== antes;
   A.crono = cerrado;
   pintarCronoTiempo();
   respaldoLocal();
@@ -1917,7 +1929,7 @@ function pausarCronoAlSalir(opciones){
        respaldo local ya conserva el acumulado. */
     try{ guardar(); }catch(err){ /* ver arriba */ }
   }
-  return true;
+  return cerro;
 }
 
 /* Texto del tiempo de un paso / total de un folio para pantalla y PDF. Usa el
@@ -2185,7 +2197,11 @@ function avisoSinGuardar(){
    "sin guardar" se apagaría solo y el avance se perdería en silencio. */
 function cronoHuella(c){
   const n = normalizarCrono(c);
-  return [n.iniciadoEn||0, n.finEn||0, n.p3Ms, n.p4Ms, n.tramo ? n.tramo.ancla + ":" + n.tramo.paso : ""].join(",");
+  const activos = Object.keys(n.activos).sort().map(d => d + "@" + n.activos[d].ancla + ":" + n.activos[d].paso).join("|");
+  const cierres = Object.keys(n.cierres).sort().map(d => d + "@" + n.cierres[d]).join("|");
+  return [n.iniciadoEn||0, n.finEn||0, n.baseP3Ms, n.baseP4Ms, n.p3Ms, n.p4Ms,
+    JSON.stringify(n.p3Tramos), JSON.stringify(n.p4Tramos), activos, cierres,
+    n.tramo ? n.tramo.ancla + ":" + n.tramo.paso : ""].join(",");
 }
 
 function huella(a){
@@ -2525,9 +2541,10 @@ function aplicarRemoto(d){
   A = fusionado;
   A.hist = huella(remoto);
   folioRemoto = d;
-  /* CRONÓMETRO: lo del otro dispositivo (inicio/fin/tramo compartido) ya llegó
-     fusionado en `fusionado.crono` (fusionarPantalla). Se re-aplica la regla local
-     para no dejar un tramo abierto si el folio ya está terminado, y se refresca el
+  /* CRONÓMETRO: lo del otro dispositivo (inicio/fin, intervalos cerrados y sus
+     sesiones activas) ya llegó fusionado en `fusionado.crono` (fusionarPantalla).
+     La sesión PROPIA no se toca (fusionarCrono con `dispositivo` = el mío). Aquí
+     se re-aplica la regla local por si el folio ya está terminado y se refresca el
      texto. Si cambió de verdad, `hayPendienteLocal()` (por huella) hará que el
      autoguardado lo suba; el refresco solo pinta. */
   actualizarCrono();

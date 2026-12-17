@@ -830,5 +830,53 @@ test("crono: crono con acumulado negativo o campo desconocido se rechaza", async
     auditoria("u1", AUTORIZADO, { id: "aud-2", crono: Object.assign({}, CRONO_OK, { extra: 1 }) })));
 });
 
+/* ---- Sesiones por dispositivo + unión de intervalos (formato NUEVO) ---- */
+const CRONO_NUEVO = {
+  iniciadoEn: 1000, finEn: null, p3Ms: 60000, p4Ms: 0, tramo: null,
+  baseP3Ms: 0, baseP4Ms: 0,
+  p3Tramos: [{ i: 1000, f: 61000 }], p4Tramos: [],
+  activos: { dsp_d1_aaaaaaaa: { ancla: 61000, paso: 4 } },
+  cierres: { dsp_d1_aaaaaaaa: 61000 }
+};
+
+test("crono: sesiones por dispositivo (p3Tramos como {i,f}, activos, cierres) se guardan", async () => {
+  const db = ctx("u1", AUTORIZADO).firestore();
+  await assertSucceeds(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", AUTORIZADO, { crono: CRONO_NUEVO })));
+});
+
+test("crono: dos sesiones activas de dispositivos distintos conviven en el documento", async () => {
+  const db = ctx("u1", AUTORIZADO).firestore();
+  const c = Object.assign({}, CRONO_NUEVO, {
+    activos: {
+      dsp_d1_aaaaaaaa: { ancla: 1000, paso: 3 },
+      dsp_d2_bbbbbbbb: { ancla: 1000, paso: 3 }
+    }
+  });
+  await assertSucceeds(setDoc(doc(db, "auditorias", "aud-1"), auditoria("u1", AUTORIZADO, { crono: c })));
+});
+
+test("crono: intervalo invertido, ancla inválida o paso fuera de 3|4 se rechazan", async () => {
+  const db = ctx("u1", AUTORIZADO).firestore();
+  await assertFails(setDoc(doc(db, "auditorias", "aud-1"),
+    auditoria("u1", AUTORIZADO, { crono: Object.assign({}, CRONO_NUEVO, { p3Tramos: [{ i: 61000, f: 1000 }] }) })));
+  await assertFails(setDoc(doc(db, "auditorias", "aud-2"),
+    auditoria("u1", AUTORIZADO, { id: "aud-2", crono: Object.assign({}, CRONO_NUEVO, { p3Tramos: [{ i: 0, f: 1000 }] }) })));
+  await assertFails(setDoc(doc(db, "auditorias", "aud-3"),
+    auditoria("u1", AUTORIZADO, { id: "aud-3", crono: Object.assign({}, CRONO_NUEVO, { activos: { d1: { ancla: 0, paso: 3 } } }) })));
+  await assertFails(setDoc(doc(db, "auditorias", "aud-4"),
+    auditoria("u1", AUTORIZADO, { id: "aud-4", crono: Object.assign({}, CRONO_NUEVO, { activos: { d1: { ancla: 10, paso: 5 } } }) })));
+  await assertFails(setDoc(doc(db, "auditorias", "aud-5"),
+    auditoria("u1", AUTORIZADO, { id: "aud-5", crono: Object.assign({}, CRONO_NUEVO, { p3Tramos: "no-lista" }) })));
+});
+
+test("crono: lista de tramos por encima del tope (24) o cierre no entero se rechazan", async () => {
+  const db = ctx("u1", AUTORIZADO).firestore();
+  const muchos = Array.from({ length: 25 }, (_, k) => ({ i: 1000 + k * 10, f: 1005 + k * 10 }));
+  await assertFails(setDoc(doc(db, "auditorias", "aud-1"),
+    auditoria("u1", AUTORIZADO, { crono: Object.assign({}, CRONO_NUEVO, { p3Tramos: muchos }) })));
+  await assertFails(setDoc(doc(db, "auditorias", "aud-2"),
+    auditoria("u1", AUTORIZADO, { id: "aud-2", crono: Object.assign({}, CRONO_NUEVO, { cierres: { d1: "x" } }) })));
+});
+
 
 

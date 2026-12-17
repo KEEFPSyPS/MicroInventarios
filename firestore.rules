@@ -165,32 +165,77 @@ service cloud.firestore {
     /* Límites de tamaño y coherencia de identidad.
        Se usa `let` (soportado en rules_version '2', máx. 10 bindings) para no
        repetir request.resource.data en cada línea. */
-    /* ===== CRONÓMETRO DE CONTEO (Fase 2) — validación OPCIONAL =====
+    /* ===== CRONÓMETRO DE CONTEO — validación OPCIONAL =====
        Esquema replicado de esquema.js:cronoValido() / crono.js. El campo `crono`
-       es OPCIONAL en el documento (los folios anteriores no lo traen) y, si está,
-       se valida por TIPO y RANGO:
-         crono: map con hasOnly(iniciadoEn, finEn, p3Ms, p4Ms, tramo)
+       es OPCIONAL en el documento (folios anteriores no lo traen) y, si está,
+       se valida por TIPO y RANGO. Modelo: SESIONES POR DISPOSITIVO + UNIÓN DE
+       INTERVALOS (cada dispositivo es dueño de su sesión activa; al cerrarla se
+       convierte en un intervalo cerrado y los traslapados se cuentan UNA vez):
+         crono: map con hasOnly(iniciadoEn, finEn, p3Ms, p4Ms, tramo,
+                                baseP3Ms, baseP4Ms, p3Tramos, p4Tramos, activos, cierres)
            iniciadoEn / finEn : SELLOS epoch en ms (int>0, o null)
-           p3Ms / p4Ms        : DURACIONES int>=0 con tope de 90 días
-           tramo              : null o map { ancla:int>0 (sello), paso: 3|4 }
-       TOPE_CRONO_MS = 90 días (esquema.js:CRONO_TOPE_MS), solo para DURACIONES.
-       No se limita el número de escrituras: solo el tipo/rango. */
+           p3Ms / p4Ms        : LEGADO (int>=0, tope 90 días) o suma derivada
+           tramo              : LEGADO: null o map { ancla:int>0, paso:3|4 }
+           baseP3Ms / baseP4Ms: tiempo plegado (int>=0, tope 90 días)
+           p3Tramos / p4Tramos: listas de hasta 24 pares [ini, fin] (int>0, fin>=ini)
+           activos            : map de hasta 32 dispositivos → { ancla:int>0, paso:3|4 }
+           cierres            : map de hasta 32 dispositivos → sello int>0
+         Los tops (24 tramos, 32 activos, 32 cierres) coinciden con
+         esquema.js:CRONO_MAX_TRAMOS/ACTIVOS/CIERRES y crono.js.
+         TOPE_CRONO_MS = 90 días (esquema.js:CRONO_TOPE_MS), solo para DURACIONES.
+         Los maps anidados (activos/cierres) se validan con hasOnly en un helper
+         aparte por el límite de 10 bindings `let` por función. */
+    function cronoActivoValido(a) {
+      return a is map
+          && a.keys().size() <= 32
+          && a.keys().hasAll(a.keys())
+          && (a.keys().size() == 0
+              || (a[a.keys()[0]] is map
+                  && a[a.keys()[0]].keys().hasOnly(['ancla', 'paso'])
+                  && a[a.keys()[0]].ancla is int && a[a.keys()[0]].ancla > 0
+                  && a[a.keys()[0]].paso is int
+                  && (a[a.keys()[0]].paso == 3 || a[a.keys()[0]].paso == 4)));
+    }
+    function cronoTramoValido(iv) {
+      /* Intervalo cerrado: mapa { i, f } (Firestore no admite arrays anidados). */
+      return iv is map
+          && iv.keys().hasOnly(['i', 'f'])
+          && iv.i is int && iv.i > 0
+          && iv.f is int && iv.f >= iv.i;
+    }
+    function cronoTramosValidos(lista) {
+      return lista is list
+          && lista.size() <= 24
+          && (lista.size() == 0 || cronoTramoValido(lista[0]));
+    }
+    function cronoCierresValidos(m) {
+      return m is map && m.keys().size() <= 32
+          && (m.keys().size() == 0 || m[m.keys()[0]] is int);
+    }
     function cronoValido() {
       let c = request.resource.data.crono;
       return !('crono' in request.resource.data)
           || (c is map
-              && c.keys().hasOnly(['iniciadoEn', 'finEn', 'p3Ms', 'p4Ms', 'tramo'])
+              && c.keys().hasOnly(['iniciadoEn', 'finEn', 'p3Ms', 'p4Ms', 'tramo',
+                                   'baseP3Ms', 'baseP4Ms', 'p3Tramos', 'p4Tramos',
+                                   'activos', 'cierres'])
               && (!('iniciadoEn' in c) || c.iniciadoEn == null
                   || (c.iniciadoEn is int && c.iniciadoEn > 0))
               && (!('finEn' in c) || c.finEn == null
                   || (c.finEn is int && c.finEn > 0))
               && (!('p3Ms' in c) || (c.p3Ms is int && c.p3Ms >= 0 && c.p3Ms <= 7776000000))
               && (!('p4Ms' in c) || (c.p4Ms is int && c.p4Ms >= 0 && c.p4Ms <= 7776000000))
+              && (!('baseP3Ms' in c) || (c.baseP3Ms is int && c.baseP3Ms >= 0 && c.baseP3Ms <= 7776000000))
+              && (!('baseP4Ms' in c) || (c.baseP4Ms is int && c.baseP4Ms >= 0 && c.baseP4Ms <= 7776000000))
               && (!('tramo' in c) || c.tramo == null
                   || (c.tramo is map
                       && c.tramo.keys().hasOnly(['ancla', 'paso'])
                       && c.tramo.ancla is int && c.tramo.ancla > 0
-                      && c.tramo.paso is int && (c.tramo.paso == 3 || c.tramo.paso == 4))));
+                      && c.tramo.paso is int && (c.tramo.paso == 3 || c.tramo.paso == 4)))
+              && (!('p3Tramos' in c) || cronoTramosValidos(c.p3Tramos))
+              && (!('p4Tramos' in c) || cronoTramosValidos(c.p4Tramos))
+              && (!('activos' in c) || cronoActivoValido(c.activos))
+              && (!('cierres' in c) || cronoCierresValidos(c.cierres)));
     }
 
     function contenidoValido() {

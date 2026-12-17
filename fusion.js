@@ -58,7 +58,7 @@
    dos dispositivos abiertos. Antes este archivo no tenía imports; se agrega este
    único y los tests que cargan fusion.js en un vm (verificar-pasos.cjs / tests)
    inyectan crono.js junto a fusion.js. */
-import { fusionarCrono } from "./crono.js";
+import { fusionarCrono, cronoADocumento } from "./crono.js";
 
 /* Campos de una partida en el orden canónico en que se comparan/escriben.
    `motivo` (Paso 3: motivo de la incidencia) y `comentario` (Paso 4) son texto
@@ -229,6 +229,9 @@ export function firmar(doc) {
      debe llegar a Firestore (las reglas no lo validan y quedaría basura). */
   const disp = dispositivoDe(d);
   if (disp) d.dispositivoId = disp; else delete d.dispositivoId;
+  /* Cronómetro: los intervalos cerrados viajan como mapas `{ i, f }` (Firestore
+     no admite arrays anidados); memoria y fusión usan pares [ini, fin]. */
+  if (d.crono != null) d.crono = cronoADocumento(d.crono);
   d._fb = firma(d);
   return d;
 }
@@ -408,12 +411,25 @@ export function fusionar(remoto, local, sello) {
   const disp = s.dispositivo != null ? String(s.dispositivo).slice(0, 128) : dispositivoDe(r);
   if (disp) out.dispositivoId = disp; else delete out.dispositivoId;
 
-  /* --- CRONÓMETRO (crono.js): se fusiona con fusionarCrono() para que dos
-     dispositivos con el folio abierto NO cuenten el tiempo dos veces (tramo
-     activo único compartido). Es OPCIONAL: un documento viejo sin `crono` sigue
-     sin él (fusionarCrono con ambos vacíos devuelve el vacío → no se escribe). --- */
-  const cronoF = fusionarCrono(r.crono, l.crono);
-  const cronoTiene = !!(cronoF.iniciadoEn || cronoF.finEn || cronoF.p3Ms > 0 || cronoF.p4Ms > 0 || cronoF.tramo);
+  /* --- CRONÓMETRO (crono.js): sesiones POR DISPOSITIVO + unión de intervalos.
+     Se fusiona con fusionarCrono() pasando el dispositivo de QUIEN GUARDA:
+       · su propia entrada en `activos` la decide su local (si cerró, se borra;
+         un remoto viejo NO la resucita) y las de los demás se conservan;
+       · los intervalos cerrados se unen y se compactan (sin doble conteo).
+     · `s.cronoAbierto === true` indica que este dispositivo sigue en captura
+       (aunque su sesión local aún no haya arrancado): solo entonces puede
+       adoptar la sesión remota de SU dispositivo si no la cerró ya.
+     Es OPCIONAL: un documento viejo sin `crono` sigue sin él (fusionarCrono con
+     ambos vacíos devuelve el vacío → no se escribe). --- */
+  const dispSello = s.dispositivo != null ? String(s.dispositivo).slice(0, 128) : dispositivoDe(l) || dispositivoDe(r);
+  const cronoF = fusionarCrono(r.crono, l.crono, {
+    dispositivo: dispSello,
+    ahora: marcaTiempo(s.en) || Number(s.en) || Date.now(),
+    abierto: s.cronoAbierto === true
+  });
+  const cronoTiene = !!(cronoF.iniciadoEn || cronoF.finEn || cronoF.p3Ms > 0 || cronoF.p4Ms > 0 ||
+    (cronoF.p3Tramos && cronoF.p3Tramos.length) || (cronoF.p4Tramos && cronoF.p4Tramos.length) ||
+    (cronoF.activos && Object.keys(cronoF.activos).length) || cronoF.tramo);
   if (cronoTiene) out.crono = cronoF;
 
   /* --- Campos opcionales heredados de documentos viejos: solo si siguen válidos. --- */
@@ -501,12 +517,21 @@ export function fusionarPantalla(remoto, pantalla, base, sello) {
   const fin = Math.max(finPant, finBase, finOut);
   if (fin > 0) out.finalizadoEn = fin;
 
-  /* CRONÓMETRO en pantalla: lo que el otro dispositivo registró (inicio/fin/
-     acumulados/tramo compartido) se VE al instante, fusionado con lo local por
-     fusionarCrono() para no duplicar el tiempo del tramo activo. Si ninguno
-     tiene crono, no se agrega la clave. */
-  const cronoPant = fusionarCrono(r.crono, l.crono);
-  if (cronoPant.iniciadoEn || cronoPant.finEn || cronoPant.p3Ms > 0 || cronoPant.p4Ms > 0 || cronoPant.tramo) {
+  /* CRONÓMETRO en pantalla: lo que el otro dispositivo registró (inicio/fin,
+     intervalos cerrados y sesiones activas) se VE al instante, fusionado con lo
+     local por fusionarCrono() SIN tocar la sesión propia ni duplicar el tramo:
+     el dispositivo que mira conserva su propia entrada en `activos` y ve las de
+     los demás (así ambos ven el tiempo unido exacto). Si ninguno tiene crono,
+     no se agrega la clave. */
+  const dispPant = s.dispositivo != null ? String(s.dispositivo).slice(0, 128) : dispositivoDe(l) || dispositivoDe(r);
+  const cronoPant = fusionarCrono(r.crono, l.crono, {
+    dispositivo: dispPant,
+    ahora: marcaTiempo(s.en) || Number(s.en) || Date.now(),
+    abierto: true
+  });
+  if (cronoPant.iniciadoEn || cronoPant.finEn || cronoPant.p3Ms > 0 || cronoPant.p4Ms > 0 ||
+      (cronoPant.p3Tramos && cronoPant.p3Tramos.length) || (cronoPant.p4Tramos && cronoPant.p4Tramos.length) ||
+      (cronoPant.activos && Object.keys(cronoPant.activos).length) || cronoPant.tramo) {
     out.crono = cronoPant;
   }
 

@@ -39,7 +39,7 @@ const {
 const { doc, setDoc, getDoc, runTransaction, serverTimestamp } = require("firebase/firestore");
 
 /* fusion.js es un módulo ES; se importa en dinámico (este archivo es CJS). */
-let fusionar, asignarPids, marcarBorrada;
+let fusionar, asignarPids, marcarBorrada, cronoADocumento;
 
 const PROJECT_ID = "microinventarios-simultaneo-test";
 
@@ -54,6 +54,7 @@ let entorno;
 
 before(async () => {
   ({ fusionar, asignarPids, marcarBorrada } = await import("../fusion.js"));
+  ({ cronoADocumento } = await import("../crono.js"));
   entorno = await initializeTestEnvironment({
     projectId: PROJECT_ID,
     firestore: {
@@ -102,6 +103,9 @@ async function guardar(db, local, sello) {
       });
       delete docFinal._m;
       delete docFinal._fb;
+      /* Firestore no admite arrays anidados: los tramos del cronómetro viajan
+         como mapas { i, f } (ver crono.js:cronoADocumento / fusion.js:firmar). */
+      if (docFinal.crono != null) docFinal.crono = cronoADocumento(docFinal.crono);
       tx.set(ref, docFinal);
     })
   );
@@ -1029,52 +1033,50 @@ test("PANTALLA · escribir aquí y a la vez en otro dispositivo: no se pierde lo
   assert.equal(estado.doc.dispositivoId, d2.ctx("idDispositivo()"), "el documento queda con el ID del que guardó al final (D2)");
 });
 
-/* ============ 12) CRONÓMETRO (Fase 2) con DOS dispositivos abiertos ============
-   El tiempo cuenta UNA SOLA VEZ aunque los dos tengan el folio abierto a la vez:
-   el tramo activo es único y compartido (fusionarCrono en fusion.js). Se prueba
+/* ============ 12) CRONÓMETRO con DOS+ dispositivos abiertos ============
+   SESIONES POR DISPOSITIVO + UNIÓN DE INTERVALOS: cada dispositivo abre, cierra
+   y reabre SU sesión sin tocar ni multiplicar el tiempo de los demás. Se prueba
    contra el emulador real con guardados por transacción (la MISMA ruta que app.js). */
+const CRONO_D1 = "dsp_d1_cronometro";
+const CRONO_D2 = "dsp_d2_cronometro";
+const CRONO_D3 = "dsp_d3_cronometro";
+const CRONO_D4 = "dsp_d4_cronometro";
 test("CRONÓMETRO: dos dispositivos con el folio abierto NO duplican el tiempo en Firestore", async () => {
   const cronoMod = await import("../crono.js");
   const id = "sim-crono-2disp";
   const db1 = cliente("u-d1", CUENTA);
   const db2 = cliente("u-d2", CUENTA);
   /* D1 abre el folio en Paso 3 con el primer dato: inicia el cronómetro (ancla 1000). */
-  const c0 = cronoMod.aplicarReglasCrono({ paso: 3, partidas: [{ fact: "10", recib: "8" }] }, 1000, false).crono;
-  const d1Doc = base(id, "u-d1", CUENTA, {
-    dispositivoId: "dsp_d1_cronometro",
-    crono: c0,
-    paso: 3
-  });
-  await guardar(db1, d1Doc, { por: CUENTA, en: dentro(1), dispositivo: "dsp_d1_cronometro" });
+  const c0 = cronoMod.aplicarReglasCrono({ paso: 3, partidas: [{ fact: "10", recib: "8" }] }, 1000, false, CRONO_D1).crono;
+  const d1Doc = base(id, "u-d1", CUENTA, { dispositivoId: CRONO_D1, crono: c0, paso: 3 });
+  await guardar(db1, d1Doc, { por: CUENTA, en: dentro(1), dispositivo: CRONO_D1 });
 
-  /* D2 ABRE el mismo folio (lee el crono con el tramo compartido). */
-  const snapAbierto = await (async () => {
-    const { getDoc } = require("firebase/firestore");
-    return (await getDoc(doc(db2, "auditorias", id))).data();
-  })();
-  assert.deepEqual(snapAbierto.crono.tramo, { ancla: 1000, paso: 3 }, "D2 ve el tramo compartido");
+  /* D2 ABRE el mismo folio (lee el crono con la sesión de D1 activa). */
+  const { getDoc } = require("firebase/firestore");
+  const snapAbierto = (await getDoc(doc(db2, "auditorias", id))).data();
+  assert.deepEqual(snapAbierto.crono.activos[CRONO_D1], { ancla: 1000, paso: 3 }, "D2 ve la sesión de D1");
 
-  /* Pasan 30 s. D2 guarda un cambio de captura: la fusión NO suma 30 s adicionales
-     (el tramo sigue siendo el mismo ancla), y el doc resultante cuenta 30 s, no 60. */
+  /* D2 aplica las reglas locales (abre SU sesión) y guarda 30 s después. */
+  const cD2 = cronoMod.aplicarReglasCrono(
+    { paso: 3, partidas: [{ fact: "10", recib: "8" }], crono: snapAbierto.crono }, 1000, false, CRONO_D2).crono;
   const d2Doc = base(id, "u-d1", CUENTA, {
-    dispositivoId: "dsp_d2_cronometro",
-    crono: JSON.parse(JSON.stringify(snapAbierto.crono)),
+    dispositivoId: CRONO_D2,
+    crono: cD2,
     paso: 3,
     /* D2 captura `recib` distinto y lo MARCA (`_m`): la fusión lo conserva. */
     _m: { cabecera: [], partidas: { p1: ["recib"] } },
     partidas: [{ pid: "p1", codigo: "A1", desc: "Uno editado por D2", fact: "10", recib: "7", realPV: "4", realBR: "4", real: "8" }]
   });
-  await guardar(db2, d2Doc, { por: CUENTA, en: 31000, dispositivo: "dsp_d2_cronometro" });
+  await guardar(db2, d2Doc, { por: CUENTA, en: 31000, dispositivo: CRONO_D2, cronoAbierto: true });
 
-  const { getDoc } = require("firebase/firestore");
   const final = (await getDoc(doc(db1, "auditorias", id))).data();
-  assert.deepEqual(final.crono.tramo, { ancla: 1000, paso: 3 }, "un solo tramo con la ancla compartida");
-  assert.equal(final.crono.p3Ms, 0, "nadie cerró el tramo: acumulado sigue en 0");
+  assert.deepEqual(Object.keys(final.crono.activos).sort(), [CRONO_D1, CRONO_D2].sort(), "las dos sesiones conviven");
+  assert.equal(final.crono.p3Ms, 0, "nadie cerró su sesión: acumulado sigue en 0");
   assert.equal(cronoMod.msTotal(final, 31000), 30000, "el tiempo cuenta UNA vez (30 s), no dos veces");
   assert.equal(final.partidas[0].recib, "7", "el dato de D2 se guardó");
 });
 
-test("CRONÓMETRO: al llegar al 100 % (Paso 5 terminado) el fin es definitivo y no hay tramo", async () => {
+test("CRONÓMETRO: al llegar al 100 % (Paso 5 terminado) el fin es definitivo y no hay sesión activa", async () => {
   const cronoMod = await import("../crono.js");
   const id = "sim-crono-fin";
   const db = cliente("u-d1", CUENTA);
@@ -1083,15 +1085,136 @@ test("CRONÓMETRO: al llegar al 100 % (Paso 5 terminado) el fin es definitivo y 
     fecha: "2026-06-10", proveedor: "Proveedor SA", folio: id,
     partidas: [{ codigo: "A1", desc: "Uno", fact: "10", recib: "8", motivo: "faltan 2", realPV: "4", realBR: "4", real: "8" }]
   };
-  const c = cronoMod.aplicarReglasCrono(Object.assign({ crono: { iniciadoEn: 1000, p4Ms: 0, tramo: { ancla: 50000, paso: 4 } } }, terminado), 90000, true).crono;
+  const previo = { iniciadoEn: 1000, finEn: null, baseP3Ms: 0, baseP4Ms: 0, p3Tramos: [[1000, 50000]],
+    p4Tramos: [], activos: { [CRONO_D1]: { ancla: 50000, paso: 4 } }, cierres: {} };
+  const c = cronoMod.aplicarReglasCrono(Object.assign({ crono: previo }, terminado), 90000, true, CRONO_D1).crono;
   assert.equal(c.finEn, 90000);
-  assert.equal(c.tramo, null);
-  const docFinal = base(id, "u-d1", CUENTA, Object.assign({ dispositivoId: "dsp_d1_cronometro", crono: c }, terminado));
+  assert.deepEqual(c.activos, {}, "con fin no queda sesión activa");
+  const docFinal = base(id, "u-d1", CUENTA, Object.assign({ dispositivoId: CRONO_D1, crono: c }, terminado));
   /* El sello va en el PASADO: al llegar al Paso 5, fusionar() fija finalizadoEn y las
      reglas exigen que no sea una fecha futura (> ahora + 15 min). */
-  await guardar(db, docFinal, { por: CUENTA, en: ahora() - 1000, dispositivo: "dsp_d1_cronometro" });
+  await guardar(db, docFinal, { por: CUENTA, en: ahora() - 1000, dispositivo: CRONO_D1 });
   const { getDoc } = require("firebase/firestore");
   const final = (await getDoc(doc(db, "auditorias", id))).data();
   assert.equal(final.crono.finEn, 90000, "el fin quedó en Firestore");
-  assert.equal(final.crono.tramo, null, "sin tramo activo tras el fin");
+  assert.deepEqual(final.crono.activos, {}, "sin sesión activa tras el fin");
+  assert.equal(cronoMod.msTotal(final, 90000), 89000, "el tiempo total es el real (1000→90000)");
+});
+
+test("CRONÓMETRO · BUG: D1 cierra/reabre mientras D2 sigue abierto — el total en Firestore es EXACTAMENTE el real", async () => {
+  const cronoMod = await import("../crono.js");
+  const id = "sim-crono-bug";
+  const db1 = cliente("u-d1", CUENTA);
+  const db2 = cliente("u-d2", CUENTA);
+  const { getDoc } = require("firebase/firestore");
+  const T = (mm, ss = 0) => 1700000000000 + (mm * 60 + ss) * 1000;  /* 10:MM:SS del día de prueba */
+  const docBase = (disp, crono) => base(id, "u-d1", CUENTA, { dispositivoId: disp, crono, paso: 3 });
+  const leer = async (db) => (await getDoc(doc(db, "auditorias", id))).data();
+  const cuerpo = { paso: 3, partidas: [{ fact: "10", recib: "8" }] };
+
+  /* 10:00 — D1 abre (primer dato del Paso 3). */
+  let c1 = cronoMod.aplicarReglasCrono(cuerpo, T(0), false, CRONO_D1).crono;
+  await guardar(db1, docBase(CRONO_D1, c1), { por: CUENTA, en: T(0), dispositivo: CRONO_D1, cronoAbierto: true });
+  /* 10:00 — D2 abre el mismo folio. */
+  const s0 = await leer(db2);
+  let c2 = cronoMod.aplicarReglasCrono(Object.assign({}, cuerpo, { crono: s0.crono }), T(0), false, CRONO_D2).crono;
+  await guardar(db2, docBase(CRONO_D2, c2), { por: CUENTA, en: T(0), dispositivo: CRONO_D2, cronoAbierto: true });
+
+  /* 10:01 — D1 SALE del folio (pausarCronoAlSalir -> cierra SOLO su sesión). */
+  c1 = cronoMod.cerrarSesion(c1, { dispositivo: CRONO_D1, ahora: T(1) });
+  await guardar(db1, docBase(CRONO_D1, c1), { por: CUENTA, en: T(1), dispositivo: CRONO_D1 });
+  let s = await leer(db1);
+  assert.equal(cronoMod.msTotal(s, T(1)), 60000, "tras cerrar D1, el reloj de D2 sigue en 1:00 (no 2:00)");
+  assert.deepEqual(Object.keys(s.crono.activos), [CRONO_D2], "solo la sesión de D2 queda activa");
+  assert.equal(cronoMod.msTotal(s, T(1, 30)), 90000, "D2 sigue a ritmo real: 1:30 a 10:01:30");
+
+  /* 10:02 — D1 vuelve a abrir (parte del documento del servidor) y cierra 10:03. */
+  c1 = cronoMod.aplicarReglasCrono(Object.assign({}, cuerpo, { crono: s.crono }), T(2), false, CRONO_D1).crono;
+  await guardar(db1, docBase(CRONO_D1, c1), { por: CUENTA, en: T(2), dispositivo: CRONO_D1, cronoAbierto: true });
+  c1 = cronoMod.cerrarSesion(c1, { dispositivo: CRONO_D1, ahora: T(3) });
+  await guardar(db1, docBase(CRONO_D1, c1), { por: CUENTA, en: T(3), dispositivo: CRONO_D1 });
+
+  /* 10:05 — D2 cierra su sesión. */
+  c2 = cronoMod.cerrarSesion(c2, { dispositivo: CRONO_D2, ahora: T(5) });
+  await guardar(db2, docBase(CRONO_D2, c2), { por: CUENTA, en: T(5), dispositivo: CRONO_D2 });
+  s = await leer(db1);
+  assert.equal(cronoMod.msTotal(s, T(5)), 300000, "total final EXACTO = 10:00→10:05 = 5:00 (300 000 ms)");
+  assert.notEqual(cronoMod.msTotal(s, T(5)), 360000, "nunca 6:00");
+  assert.notEqual(cronoMod.msTotal(s, T(5)), 480000, "nunca 8:00");
+  assert.deepEqual(s.crono.p3Tramos, [{ i: T(0), f: T(5) }], "un solo intervalo compactado [10:00, 10:05] (mapa {i,f} en Firestore)");
+});
+
+test("CRONÓMETRO · pausa entre sesiones: la pausa NO cuenta (total 5:00, no 13:00)", async () => {
+  const cronoMod = await import("../crono.js");
+  const id = "sim-crono-pausa";
+  const db1 = cliente("u-d1", CUENTA);
+  const db2 = cliente("u-d2", CUENTA);
+  const { getDoc } = require("firebase/firestore");
+  const T = (mm) => 1700000000000 + mm * 60000;
+  const docBase = (disp, crono) => base(id, "u-d1", CUENTA, { dispositivoId: disp, crono, paso: 3 });
+  const leer = async (db) => (await getDoc(doc(db, "auditorias", id))).data();
+  const cuerpo = { paso: 3, partidas: [{ fact: "10", recib: "8" }] };
+
+  /* 10:00 — D1 abre; D2 abre. */
+  let c1 = cronoMod.aplicarReglasCrono(cuerpo, T(0), false, CRONO_D1).crono;
+  await guardar(db1, docBase(CRONO_D1, c1), { por: CUENTA, en: T(0), dispositivo: CRONO_D1, cronoAbierto: true });
+  const s0 = await leer(db2);
+  let c2 = cronoMod.aplicarReglasCrono(Object.assign({}, cuerpo, { crono: s0.crono }), T(0), false, CRONO_D2).crono;
+  await guardar(db2, docBase(CRONO_D2, c2), { por: CUENTA, en: T(0), dispositivo: CRONO_D2, cronoAbierto: true });
+  /* 10:02 — ambos cierran (folio en pausa). */
+  c1 = cronoMod.cerrarSesion(c1, { dispositivo: CRONO_D1, ahora: T(2) });
+  await guardar(db1, docBase(CRONO_D1, c1), { por: CUENTA, en: T(2), dispositivo: CRONO_D1 });
+  c2 = cronoMod.cerrarSesion(c2, { dispositivo: CRONO_D2, ahora: T(2) });
+  await guardar(db2, docBase(CRONO_D2, c2), { por: CUENTA, en: T(2), dispositivo: CRONO_D2 });
+  let s = await leer(db1);
+  assert.equal(cronoMod.msTotal(s, T(10)), 120000, "en pausa (10:02→10:10) el total queda en 2:00");
+  /* 10:10 — D2 reabre y cierra 10:13. */
+  c2 = cronoMod.aplicarReglasCrono(Object.assign({}, cuerpo, { crono: s.crono }), T(10), false, CRONO_D2).crono;
+  await guardar(db2, docBase(CRONO_D2, c2), { por: CUENTA, en: T(10), dispositivo: CRONO_D2, cronoAbierto: true });
+  c2 = cronoMod.cerrarSesion(c2, { dispositivo: CRONO_D2, ahora: T(13) });
+  await guardar(db2, docBase(CRONO_D2, c2), { por: CUENTA, en: T(13), dispositivo: CRONO_D2 });
+  s = await leer(db1);
+  assert.equal(cronoMod.msTotal(s, T(13)), 300000, "total = 2:00 + 3:00 = 5:00 (la pausa no cuenta)");
+  assert.notEqual(cronoMod.msTotal(s, T(13)), 780000, "nunca 13:00");
+  assert.deepEqual(s.crono.p3Tramos, [{ i: T(0), f: T(2) }, { i: T(10), f: T(13) }], "dos intervalos separados por la pausa");
+});
+
+test("CRONÓMETRO · CUATRO dispositivos (misma cuenta) abren y cierran: el traslape cuenta UNA vez", async () => {
+  const cronoMod = await import("../crono.js");
+  const id = "sim-crono-4disp";
+  const clientes = [cliente("u-d1", CUENTA), cliente("u-d2", CUENTA), cliente("u-d3", CUENTA), cliente("u-d4", CUENTA)];
+  const disps = [CRONO_D1, CRONO_D2, CRONO_D3, CRONO_D4];
+  const { getDoc } = require("firebase/firestore");
+  const T = (mm, ss = 0) => 1700000000000 + (mm * 60 + ss) * 1000;
+  const leer = async (db) => (await getDoc(doc(db, "auditorias", id))).data();
+  const cuerpo = { paso: 3, partidas: [{ fact: "10", recib: "8" }] };
+
+  /* 10:00 — los cuatro abren el folio (cada uno con su sesión). */
+  for (let i = 0; i < 4; i++) {
+    const db = clientes[i];
+    const st = i === 0 ? null : await leer(db);
+    const c = cronoMod.aplicarReglasCrono(Object.assign({}, cuerpo, { crono: st ? st.crono : null }), T(0), false, disps[i]).crono;
+    await guardar(db, base(id, "u-d1", CUENTA, { dispositivoId: disps[i], crono: c, paso: 3 }),
+      { por: CUENTA, en: T(0), dispositivo: disps[i], cronoAbierto: true });
+  }
+  let s = await leer(clientes[0]);
+  assert.deepEqual(Object.keys(s.crono.activos).sort(), disps.slice().sort(), "cuatro sesiones activas");
+  assert.equal(cronoMod.msTotal(s, T(0, 30)), 30000, "4 dispositivos a la vez: 0:30, no 2:00");
+  /* 10:00:30 — D1 cierra: los otros tres siguen y el total no cambia. */
+  const cD1 = cronoMod.cerrarSesion(s.crono, { dispositivo: CRONO_D1, ahora: T(0, 30) });
+  await guardar(clientes[0], base(id, "u-d1", CUENTA, { dispositivoId: CRONO_D1, crono: cD1, paso: 3 }),
+    { por: CUENTA, en: T(0, 30), dispositivo: CRONO_D1 });
+  s = await leer(clientes[0]);
+  assert.equal(cronoMod.msTotal(s, T(0, 30)), 30000, "tras cerrar D1 sigue en 0:30");
+  assert.equal(Object.keys(s.crono.activos).length, 3, "los otros tres siguen abiertos");
+  /* 10:01 — los tres restantes cierran: total EXACTO 1:00. */
+  for (let i = 1; i < 4; i++) {
+    const db = clientes[i];
+    const st = await leer(db);
+    const c = cronoMod.cerrarSesion(st.crono, { dispositivo: disps[i], ahora: T(1) });
+    await guardar(db, base(id, "u-d1", CUENTA, { dispositivoId: disps[i], crono: c, paso: 3 }),
+      { por: CUENTA, en: T(1), dispositivo: disps[i] });
+  }
+  s = await leer(clientes[0]);
+  assert.equal(cronoMod.msTotal(s, T(1)), 60000, "total exacto = 1:00 con 4 dispositivos");
 });

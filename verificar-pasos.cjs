@@ -2639,15 +2639,17 @@ test("FASE 2 · cronómetro: inicia al 1er dato del Paso 3 y se detiene al llega
     return JSON.stringify({ antes, sinInicio, inicio, trasInicio, aP4, trasP4, fin, trasFin, retro,
       trasRetro: JSON.parse(JSON.stringify(A.crono)), terminado: folioTerminado(A) });
   })()`, sandbox));
+  const activos = (c) => Object.keys((c && c.activos) || {});
+  const sesion = (c) => { const k = Object.keys((c && c.activos) || {})[0]; return k ? c.activos[k] : null; };
   ok(r.antes === false && r.sinInicio === null, "sin dato del Paso 3 el cronómetro NO arranca todavía");
-  ok(r.inicio === true && r.trasInicio.iniciadoEn === 5000 && r.trasInicio.tramo && r.trasInicio.tramo.paso === 3,
-     "el 1er dato del Paso 3 inicia el cronómetro y abre el tramo de Paso 3: " + JSON.stringify(r.trasInicio));
-  ok(r.aP4 === true && r.trasP4.p3Ms === 60000 && r.trasP4.tramo && r.trasP4.tramo.paso === 4,
-     "al pasar a Paso 4 se acumulan 60 s en Paso 3 y corre el tramo de Paso 4: " + JSON.stringify(r.trasP4));
-  ok(r.fin === true && r.trasFin.finEn === 125000 && r.trasFin.tramo === null,
-     "al llegar al 100 % se fija el fin definitivo y se cierra el tramo: " + JSON.stringify(r.trasFin));
+  ok(r.inicio === true && r.trasInicio.iniciadoEn === 5000 && activos(r.trasInicio).length === 1 && sesion(r.trasInicio).paso === 3,
+     "el 1er dato del Paso 3 inicia el cronómetro y abre la sesión de ESTE dispositivo en Paso 3: " + JSON.stringify(r.trasInicio));
+  ok(r.aP4 === true && r.trasP4.p3Tramos.length === 1 && r.trasP4.p3Tramos[0][1] - r.trasP4.p3Tramos[0][0] === 60000 && sesion(r.trasP4).paso === 4,
+     "al pasar a Paso 4 se acumulan 60 s en Paso 3 (intervalo cerrado) y corre la sesión de Paso 4: " + JSON.stringify(r.trasP4));
+  ok(r.fin === true && r.trasFin.finEn === 125000 && activos(r.trasFin).length === 0,
+     "al llegar al 100 % se fija el fin definitivo y se cierran las sesiones: " + JSON.stringify(r.trasFin));
   ok(r.trasFin.p4Ms === 60000, "el Paso 4 acumula 60 s (65 s → 125 s): " + r.trasFin.p4Ms);
-  ok(r.retro === false && r.trasRetro.finEn === 125000 && r.trasRetro.tramo === null,
+  ok(r.retro === false && r.trasRetro.finEn === 125000 && activos(r.trasRetro).length === 0,
      "retroceder de paso tras terminar NO reabre el cronómetro (fin definitivo)");
 }));
 
@@ -2657,7 +2659,8 @@ test("FASE 2 · el refresco visual del cronómetro NO guarda ni dispara autoguar
     vista = 'nueva'; msg = '';
     A = normalizar({ id:'A-CRO2', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
       proveedor:'ACME', folio:'CRO-2', verificador:'Ana', paso:3, creado:1,
-      crono:{ iniciadoEn: 1000, finEn: null, p3Ms: 0, p4Ms: 0, tramo:{ ancla: 1000, paso: 3 } },
+      crono:{ iniciadoEn: 1000, finEn: null, baseP3Ms: 0, baseP4Ms: 0, p3Tramos: [], p4Tramos: [],
+              activos:{ [idDispositivo()]: { ancla: 1000, paso: 3 } }, cierres: {} },
       partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', realPV:'', realBR:'', real:'' } ] });
     A.hist = huella(A);
     const autosAntes = globalThis.__autos || 0;
@@ -2670,7 +2673,8 @@ test("FASE 2 · el refresco visual del cronómetro NO guarda ni dispara autoguar
     try { for (let i = 0; i < 5; i++) pintarCronoTiempo(); } finally { Date.now = realNow; }
     const hayPend = huella(A) !== A.hist;
     /* La huella incluye el crono ALMACENADO: el paso del tiempo NO la cambia. */
-    const tramoIgual = JSON.stringify(A.crono.tramo) === JSON.stringify({ ancla: 1000, paso: 3 });
+    const propio = A.crono.activos[idDispositivo()];
+    const tramoIgual = JSON.stringify(propio) === JSON.stringify({ ancla: 1000, paso: 3 });
     /* Tampoco se programó un autoguardado (no hay timer pendiente por el refresco). */
     const timerPendiente = !!autoguardadoTimer;
     /* Y un guardado explícito tras el refresco no se dispara por huella. */
@@ -2678,7 +2682,7 @@ test("FASE 2 · el refresco visual del cronómetro NO guarda ni dispara autoguar
     return JSON.stringify({ autosAntes, autosDespues, hayPend, tramoIgual, timerPendiente,
       capturadoAntes, capturadoDespues: !!globalThis.__capturado });
   })()`, sandbox));
-  ok(r.tramoIgual === true, "el refresco visual no toca el tramo almacenado del cronómetro");
+  ok(r.tramoIgual === true, "el refresco visual no toca la sesión almacenada del cronómetro");
   ok(r.hayPend === false, "el paso del tiempo NO cambia la huella (no hay cambios que guardar)");
   ok(r.timerPendiente === false, "el refresco no programa autoguardado");
   ok(r.autosAntes === r.autosDespues, "el refresco no dispara escrituras");
@@ -2689,17 +2693,22 @@ test("FASE 2 · persistencia tras recargar: el cronómetro guardado se retoma al
   const r = JSON.parse(await vm.runInContext(`(async function(){
     usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
     vista = 'nueva'; msg = '';
-    /* Es lo que habría quedado en Firestore: crono con p3Ms acumulado y tramo de Paso 4. */
+    /* Es lo que habría quedado en Firestore: crono con p3Tramos (60 s cerrados) y
+       la sesión del Paso 4 abierta en 65000 (del propio dispositivo o de otro). */
+    const disp = idDispositivo();
+    const crono = { iniciadoEn: 1000, finEn: null, baseP3Ms: 0, baseP4Ms: 0,
+      p3Tramos: [[5000, 65000]], p4Tramos: [], activos: {}, cierres: {} };
+    crono.activos[disp] = { ancla: 65000, paso: 4 };
     const guardado = { id:'A-CRO3', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
       proveedor:'ACME', folio:'CRO-3', verificador:'Ana', paso:4, creado:1,
-      crono:{ iniciadoEn: 1000, finEn: null, p3Ms: 60000, p4Ms: 0, tramo:{ ancla: 65000, paso: 4 } },
+      crono,
       partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'faltan 2', realPV:'4', realBR:'', real:'4' } ] };
     /* Se "recarga": se abre el folio desde el documento del servidor (elegirAbierto). */
     elegirAbierto(guardado);
     const trasReabrir = JSON.parse(JSON.stringify(A.crono));
-    /* El tiempo no se reinicia: el tramo sigue con su ancla y el Paso 3 conserva sus 60 s. */
+    /* El tiempo no se reinicia: la sesión sigue con su ancla y el Paso 3 conserva sus 60 s. */
     const p3 = msPaso(A, 3, 65000 + 5000);
-    const p4 = msPaso(A, 4, 65000 + 5000);
+    const p4 = msTotal(A, 65000 + 5000) - p3;
     const total = msTotal(A, 65000 + 5000);
     /* El texto de pantalla usa el reloj real: se comprueba el FORMATO (m:ss) y que
        un folio anterior sin crono muestre "Sin registro". */
@@ -2707,10 +2716,13 @@ test("FASE 2 · persistencia tras recargar: el cronómetro guardado se retoma al
     const viejo = JSON.parse(JSON.stringify(guardado)); delete viejo.crono;
     const textoViejo = tiempoTotal(viejo);
     return JSON.stringify({ trasReabrir, p3, p4, total, texto, textoViejo,
-      iniciadoEn: A.crono && A.crono.iniciadoEn, ancla: A.crono && A.crono.tramo && A.crono.tramo.ancla });
+      iniciadoEn: A.crono && A.crono.iniciadoEn,
+      ancla: A.crono && A.crono.activos && A.crono.activos[disp] && A.crono.activos[disp].ancla,
+      anclaDeOtro: A.crono && A.crono.activos && A.crono.activos['otro-disp'] });
   })()`, sandbox));
   ok(r.iniciadoEn === 1000, "el inicio se conserva tras recargar: " + r.iniciadoEn);
-  ok(r.ancla === 65000, "el tramo activo se retoma con su ancla (no se reinicia): " + r.ancla);
+  ok(r.ancla === 65000, "la sesión activa se retoma con su ancla (no se reinicia): " + r.ancla);
+  ok(r.anclaDeOtro === undefined, "no aparece una sesión de otro dispositivo que no existía");
   ok(r.p3 === 60000, "Paso 3 conserva sus 60 s acumulados: " + r.p3);
   ok(r.p4 === 5000, "Paso 4 sigue corriendo desde el ancla: " + r.p4);
   ok(r.total === 65000, "total = p3 + p4 = 65 s: " + r.total);
@@ -2774,10 +2786,13 @@ test("FASE 2 · pulsar `sig` de Paso 4→5: guardar() recibe crono.finEn sellado
       vista = 'nueva'; msg = '';
       const ahora = Date.now();
       /* Folio en Paso 4 con todo capturado (listo para avanzar) y cronómetro corriendo en
-         el Paso 4 (tramo abierto con ancla en el pasado). */
+         el Paso 4 (sesión de ESTE dispositivo abierta con ancla en el pasado). */
+      const cronoSig = { iniciadoEn: ahora - 120000, finEn: null, baseP3Ms: 0, baseP4Ms: 0,
+        p3Tramos: [[ahora - 120000, ahora - 60000]], p4Tramos: [], activos: {}, cierres: {} };
+      cronoSig.activos[idDispositivo()] = { ancla: ahora - 60000, paso: 4 };
       A = normalizar({ id:'A-SIG5', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
         proveedor:'ACME', folio:'SIG-5', verificador:'Ana', paso:4, creado:1,
-        crono:{ iniciadoEn: ahora - 120000, finEn: null, p3Ms: 60000, p4Ms: 0, tramo:{ ancla: ahora - 60000, paso: 4 } },
+        crono: cronoSig,
         partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'10', realPV:'5', realBR:'5', real:'10' } ] });
       A.hist = huella(A);
       /* Se pulsa Guardar y continuar (sig) → Paso 5 = 100 %. */
@@ -2794,7 +2809,8 @@ test("FASE 2 · pulsar `sig` de Paso 4→5: guardar() recibe crono.finEn sellado
   ok(r.paso === 5 && r.terminado === true, "el clic en sig lleva el folio al Paso 5 terminado: paso " + r.paso);
   ok(r.cronoEscrito && typeof r.cronoEscrito.finEn === "number" && r.cronoEscrito.finEn > 0,
      "el guardado de sig YA incluye crono.finEn sellado: " + JSON.stringify(r.cronoEscrito));
-  ok(r.cronoEscrito && r.cronoEscrito.tramo === null, "y el tramo queda cerrado (tramo: null) en el mismo guardado");
+  ok(r.cronoEscrito && Object.keys(r.cronoEscrito.activos || {}).length === 0,
+     "y las sesiones activas quedan cerradas en el mismo guardado: " + JSON.stringify(r.cronoEscrito && r.cronoEscrito.activos));
   ok(r.cronoEscrito && r.cronoEscrito.p4Ms >= 60000, "el paso 4 acumula su delta antes de guardar: " + (r.cronoEscrito && r.cronoEscrito.p4Ms));
 });
 
@@ -2806,9 +2822,12 @@ test("FASE 2 · salir del folio hacia el Historial (nHist) cierra el tramo y gua
       usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
       vista = 'nueva'; msg = '';
       const ahora = Date.now();
+      const cronoHist = { iniciadoEn: ahora - 90000, finEn: null, baseP3Ms: 0, baseP4Ms: 0,
+        p3Tramos: [], p4Tramos: [], activos: {}, cierres: {} };
+      cronoHist.activos[idDispositivo()] = { ancla: ahora - 30000, paso: 3 };
       A = normalizar({ id:'A-HIST', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
         proveedor:'ACME', folio:'HIST-1', verificador:'Ana', paso:3, creado:1,
-        crono:{ iniciadoEn: ahora - 90000, finEn: null, p3Ms: 0, p4Ms: 0, tramo:{ ancla: ahora - 30000, paso: 3 } },
+        crono: cronoHist,
         partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'faltan 2', realPV:'', realBR:'', real:'' } ] });
       A.hist = huella(A);
       store.all = async () => [];
@@ -2827,7 +2846,7 @@ test("FASE 2 · salir del folio hacia el Historial (nHist) cierra el tramo y gua
     }
   })()`, sandbox));
   ok(r.vista === "hist", "el clic en nHist lleva al Historial: " + r.vista);
-  ok(r.escrito && r.escrito.tramo === null, "el tramo activo quedó cerrado (tramo: null) al salir del folio: " + JSON.stringify(r.escrito));
+  ok(r.escrito && Object.keys(r.escrito.activos || {}).length === 0, "la sesión activa quedó cerrada al salir del folio: " + JSON.stringify(r.escrito));
   ok(r.escrito && r.escrito.p3Ms >= 30000, "el Paso 3 acumuló el tiempo corrido antes de salir: " + (r.escrito && r.escrito.p3Ms));
   ok(r.finEn === null, "salir del folio NO sella finEn (solo lo hace llegar al 100 %): " + r.finEn);
 });
@@ -2837,24 +2856,28 @@ test("FASE 2 · apagar la pantalla (visibilitychange) NO pausa; cerrar la pesta�
     usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
     vista = 'nueva'; msg = '';
     const ahora = Date.now();
+    const dispPant = idDispositivo();
+    const cronoPant = { iniciadoEn: ahora - 90000, finEn: null, baseP3Ms: 0, baseP4Ms: 0,
+      p3Tramos: [], p4Tramos: [], activos: {}, cierres: {} };
+    cronoPant.activos[dispPant] = { ancla: ahora - 30000, paso: 3 };
     A = normalizar({ id:'A-PANT', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
       proveedor:'ACME', folio:'PANT-1', verificador:'Ana', paso:3, creado:1,
-      crono:{ iniciadoEn: ahora - 90000, finEn: null, p3Ms: 0, p4Ms: 0, tramo:{ ancla: ahora - 30000, paso: 3 } },
+      crono: cronoPant,
       partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'faltan 2', realPV:'', realBR:'', real:'' } ] });
     A.hist = huella(A);
-    /* 1) Se apaga la pantalla (visibilityState = "hidden"): el tramo debe SEGUIR activo.
+    /* 1) Se apaga la pantalla (visibilityState = "hidden"): la sesión debe SEGUIR activa.
        visibilitychange NO pausa el cronómetro. */
     document.visibilityState = "hidden";
     globalThis.__handlers.visibilitychange({});
-    const tramoTrasApagar = A.crono.tramo;
+    const sesionTrasApagar = A.crono.activos[dispPant];
     document.visibilityState = "visible";
-    /* 2) Se cierra la pestaña: pausarCronoAlSalir (lo que hace pagehide) SÍ cierra el tramo. */
+    /* 2) Se cierra la pestaña: pausarCronoAlSalir (lo que hace pagehide) SÍ cierra la sesión. */
     const cerro = globalThis.app.pausarCronoAlSalir({ guardar: false });
-    return JSON.stringify({ tramoTrasApagar, cerro, tras: JSON.parse(JSON.stringify(A.crono)) });
+    return JSON.stringify({ sesionTrasApagar, cerro, tras: JSON.parse(JSON.stringify(A.crono)) });
   })()`, sandbox));
-  ok(r.tramoTrasApagar && r.tramoTrasApagar.paso === 3, "apagar la pantalla NO detiene el cronómetro (el tramo sigue activo)");
-  ok(r.cerro === true && r.tras.tramo === null && r.tras.p3Ms >= 30000,
-     "salir del folio/pestaña SÍ cierra el tramo y acumula: " + JSON.stringify(r.tras));
+  ok(r.sesionTrasApagar && r.sesionTrasApagar.paso === 3, "apagar la pantalla NO detiene el cronómetro (la sesión sigue activa)");
+  ok(r.cerro === true && Object.keys(r.tras.activos || {}).length === 0 && r.tras.p3Ms >= 30000,
+     "salir del folio/pestaña SÍ cierra la sesión y acumula: " + JSON.stringify(r.tras));
 }));
 
 test("FASE 2 · `crono.js` está en SHELL de sw.js y en ARCHIVOS de actualizar-version-sw.mjs", () => {
@@ -2862,5 +2885,61 @@ test("FASE 2 · `crono.js` está en SHELL de sw.js y en ARCHIVOS de actualizar-v
   const versionador = fs.readFileSync("scripts/actualizar-version-sw.mjs", "utf8");
   ok(/SHELL\s*=\s*\[[^\]]*"\.\/crono\.js"/.test(sw), "sw.js incluye ./crono.js en el arreglo SHELL");
   ok(/ARCHIVOS\s*=\s*\[[^\]]*"crono\.js"/.test(versionador), "actualizar-version-sw.mjs incluye crono.js en ARCHIVOS");
+});
+
+/* ============ FASE 2 (BUG del cronómetro inflado con DOS dispositivos) ============
+   Escenario real reportado: D1 y D2 (misma cuenta) abren el mismo folio; D1 sale
+   (pausarCronoAlSalir) mientras D2 sigue abierto, D1 vuelve a abrir y cerrar varias
+   veces. El tiempo NUNCA debe inflarse: el total final debe ser el tiempo real.
+   Se corre la app REAL para D1 (actualizarCrono, pausarCronoAlSalir, normalizar,
+   fusionar/fusionarCrono) y el lado D2 con el mismo crono.js/fusion.js del sandbox,
+   intercambiando los documentos por el "servidor" (globalThis.__remoto). */
+test("FASE 2 · BUG cronómetro: D1 cierra y reabre mientras D2 sigue abierto → el total es el real (5:00)", async () => {
+  const r = JSON.parse(await vm.runInContext(`(function(){
+    usuario = { uid:'u-ana', email:'refaccionariahepa@gmail.com', emailVerified:true };
+    vista = 'nueva'; msg = '';
+    const T = (mm, ss) => 1700000000000 + ((mm*60) + (ss||0)) * 1000;  /* 10:MM:SS del día de prueba */
+    const D1 = 'dsp_d1_cronometro', D2 = 'dsp_d2_cronometro';
+    const base = { id:'A-BUGCRONO', uid:'u-ana', email:'refaccionariahepa@gmail.com', fecha:'2026-10-23',
+      proveedor:'ACME', folio:'BUG-1', verificador:'Ana', paso:3, creado:1,
+      partidas:[ { pid:'p1', codigo:'A1', desc:'Pieza', fact:'10', recib:'8', motivo:'faltan 2', realPV:'', realBR:'', real:'' } ] };
+    /* --- "Servidor" simulado: lo que queda tras fusionar(remoto, local) --- */
+    let server = null;
+    const guardarDe = (disp, localDoc) => {
+      server = fusionar(server, localDoc, { por: 'refaccionariahepa@gmail.com', en: T(0), dispositivo: disp, cronoAbierto: true });
+      return server;
+    };
+    /* --- D1: la app real; se fija idDispositivo fijo --- */
+    idDispositivo = () => D1;
+    const abrirD1 = (ahora) => { A = normalizar(Object.assign({}, base, { crono: server ? JSON.parse(JSON.stringify(server.crono)) : undefined })); actualizarCrono(ahora); };
+    const cerrarD1 = (ahora) => { const realNow = Date.now; Date.now = () => ahora; try { pausarCronoAlSalir({ guardar:false }); } finally { Date.now = realNow; } return JSON.parse(JSON.stringify(A.crono)); };
+    /* --- D2: mismo crono.js, su sesión propia --- */
+    let cD2 = null;
+    const abrirD2 = (ahora) => { const doc = { paso:3, partidas: base.partidas, crono: server ? JSON.parse(JSON.stringify(server.crono)) : null };
+      cD2 = aplicarReglasCrono(doc, ahora, false, D2).crono; guardarDe(D2, Object.assign({}, base, { dispositivoId: D2, crono: cD2 })); };
+    const cerrarD2 = (ahora) => { cD2 = cerrarSesion(cD2, { dispositivo: D2, ahora }); guardarDe(D2, Object.assign({}, base, { dispositivoId: D2, crono: cD2 })); };
+
+    /* 10:00 — D1 abre y guarda; D2 abre y guarda. */
+    abrirD1(T(0)); guardarDe(D1, Object.assign({}, A, { dispositivoId: D1, crono: JSON.parse(JSON.stringify(A.crono)) }));
+    abrirD2(T(0));
+    const total_1001 = msTotal(server, T(1));            /* ambos abiertos: 1:00 */
+    /* 10:01 — D1 sale (pausarCronoAlSalir cierra SOLO su sesión) y guarda. */
+    const c1cerrado = cerrarD1(T(1));
+    guardarDe(D1, Object.assign({}, A, { dispositivoId: D1, crono: c1cerrado }));
+    const total_tras_cierre_D1 = msTotal(server, T(1));   /* D2 sigue: sigue 1:00 */
+    /* 10:02 — D1 vuelve a abrir y 10:03 cierra. */
+    abrirD1(T(2)); guardarDe(D1, Object.assign({}, A, { dispositivoId: D1, crono: JSON.parse(JSON.stringify(A.crono)) }));
+    const c1cerrado2 = cerrarD1(T(3));
+    guardarDe(D1, Object.assign({}, A, { dispositivoId: D1, crono: c1cerrado2 }));
+    /* 10:05 — D2 cierra. */
+    cerrarD2(T(5));
+    const totalFinal = msTotal(server, T(5));
+    return JSON.stringify({ total_1001, total_tras_cierre_D1, totalFinal,
+      tramos: server.crono.p3Tramos });
+  })()`, sandbox));
+  ok(r.total_1001 === 60000, "10:00→10:01 con ambos abiertos = 1:00 (no 2:00): " + r.total_1001);
+  ok(r.total_tras_cierre_D1 === 60000, "tras cerrar D1, D2 sigue en 1:00 (no 2:00): " + r.total_tras_cierre_D1);
+  ok(r.totalFinal === 300000, "total final EXACTO = 10:00→10:05 = 5:00 (300 000 ms): " + r.totalFinal);
+  ok(r.totalFinal !== 360000 && r.totalFinal !== 480000, "nunca inflado (6:00 u 8:00): " + r.totalFinal);
 });
 
